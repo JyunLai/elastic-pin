@@ -1,0 +1,3 @@
+mode,h2d_gbps,d2h_gbps,bidir_gbps
+Pageable (malloc),8.4549,7.9769,8.1854
+Pinned (cudaHostAlloc),12.5100,13.1368,22.0215
