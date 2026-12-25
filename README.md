@@ -114,7 +114,7 @@ To evaluate memory contention safely, an 8,256 MiB host cache pool continuously 
 
 ### Build, Run & Plot
 ```bash
-git clone https://github.com/<YOUR_GITHUB_USERNAME>/elastic-pin.git
+git clone https://github.com/JyunLai/elastic-pin.git
 cd elastic-pin
 
 # Run all Milestone 1 benchmarks (safe floor enabled by default) and generate plots
