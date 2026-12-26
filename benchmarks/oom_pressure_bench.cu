@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,9 +14,12 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "elastic_pin/slab_pool.hpp"
 
 #define CUDA_CHECK(call)                                                       \
   do {                                                                         \
@@ -28,6 +32,15 @@
   } while (0)
 
 using Clock = std::chrono::steady_clock;
+
+static double percentile(std::vector<double> samples, double p) {
+  if (samples.empty()) return 0.0;
+  std::sort(samples.begin(), samples.end());
+  double rank = (p / 100.0) * static_cast<double>(samples.size());
+  size_t idx = (rank <= 1.0) ? 0 : static_cast<size_t>(std::ceil(rank)) - 1;
+  if (idx >= samples.size()) idx = samples.size() - 1;
+  return samples[idx];
+}
 
 struct MemInfo {
   double mem_avail_mb = 0;
@@ -69,7 +82,6 @@ static unsigned long long read_psi_some_total_us() {
   return 0;
 }
 
-// Shared memory between parent and forked neighbor (created BEFORE CUDA init)
 enum NeighborState : int {
   NB_IDLE = 0,
   NB_RUNNING = 1,
@@ -99,7 +111,6 @@ static const char* state_name(int s) {
 
 static void run_neighbor_child(SharedState* sh, long long target_mb,
                                long long safe_floor_mb, bool real_oom) {
-  // Always sacrifice this child first if OOM strikes — protects SSH/VS Code
   if (FILE* f = std::fopen("/proc/self/oom_score_adj", "w")) {
     std::fputs("1000\n", f);
     std::fclose(f);
@@ -131,7 +142,6 @@ static void run_neighbor_child(SharedState* sh, long long target_mb,
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         continue;
       }
-      // Write non-zero pattern so Linux actually commits unique physical pages
       std::memset(p, static_cast<int>((blocks.size() % 250) + 1), kStepBytes);
       blocks.push_back(p);
       allocated += kStepMB;
@@ -193,12 +203,13 @@ static void repin_slab_2m(Slab2M& s) {
 
 struct Options {
   std::string mode = "static_pinned";
-  long long pool_mb = 0;       // 0 = auto 58% of MemAvailable
-  long long neighbor_mb = 0;   // 0 = auto 62% of MemAvailable
+  long long pool_mb = 0;
+  long long neighbor_mb = 0;
   long long safe_floor_mb = 1024;
   int duration_sec = 22;
   bool real_oom = false;
   std::string csv_path = "results/pressure_timeline.csv";
+  std::string summary_csv_path = "";
   bool append = false;
 };
 
@@ -219,6 +230,7 @@ static Options parse_args(int argc, char** argv) {
     else if (a == "--safe-floor-mb") opt.safe_floor_mb = std::stoll(next_val());
     else if (a == "--duration-sec") opt.duration_sec = std::stoi(next_val());
     else if (a == "--csv") opt.csv_path = next_val();
+    else if (a == "--summary-csv") opt.summary_csv_path = next_val();
     else if (a == "--real-oom") opt.real_oom = true;
     else if (a == "--append") opt.append = true;
     else {
@@ -231,8 +243,9 @@ static Options parse_args(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   Options opt = parse_args(argc, argv);
-  if (opt.mode != "static_pinned" && opt.mode != "pageable" && opt.mode != "reclaimable") {
-    std::cerr << "Invalid --mode (use static_pinned | pageable | reclaimable)\n";
+  if (opt.mode != "static_pinned" && opt.mode != "pageable" &&
+      opt.mode != "reclaimable" && opt.mode != "elastic_pin") {
+    std::cerr << "Invalid --mode (use static_pinned | pageable | reclaimable | elastic_pin)\n";
     return EXIT_FAILURE;
   }
 
@@ -266,7 +279,7 @@ int main(int argc, char** argv) {
   sh->state = NB_IDLE;
   sh->alloc_mb = 0;
 
-  // CRITICAL: fork() BEFORE touching any CUDA API
+  // CRITICAL: fork() BEFORE touching any CUDA API or constructing ElasticPinPool
   pid_t child_pid = fork();
   if (child_pid < 0) {
     std::perror("fork failed");
@@ -290,8 +303,13 @@ int main(int argc, char** argv) {
 
   std::vector<void*> chunks64;
   std::vector<Slab2M> slabs2;
+  std::unique_ptr<elastic_pin::ElasticPinPool> ep_pool;
   size_t resident_slabs2 = 0;
   double pool_resident_mb = static_cast<double>(opt.pool_mb);
+
+  const double yield_watermark_mb = 3072.0;
+  const double repin_floor_mb = 4096.0;
+  constexpr size_t kBatchSlabs = 128; // 256 MiB for M1 sync prototype
 
   std::cout << "  Allocating " << opt.pool_mb << " MiB pool..." << std::flush;
   if (opt.mode == "static_pinned" || opt.mode == "pageable") {
@@ -313,7 +331,7 @@ int main(int argc, char** argv) {
       chunks64.push_back(p);
     }
     pool_resident_mb = static_cast<double>(chunks64.size() * 64);
-  } else {
+  } else if (opt.mode == "reclaimable") {
     size_t n_slabs = static_cast<size_t>(opt.pool_mb / 2);
     slabs2.reserve(n_slabs);
     for (size_t i = 0; i < n_slabs; ++i) {
@@ -321,21 +339,29 @@ int main(int argc, char** argv) {
     }
     resident_slabs2 = slabs2.size();
     pool_resident_mb = static_cast<double>(resident_slabs2 * 2);
+  } else {
+    // Milestone 2: libelasticpin with async background PSI reclaim & prepin
+    elastic_pin::PoolConfig cfg;
+    cfg.num_slabs = static_cast<size_t>(opt.pool_mb / 2);
+    cfg.min_pinned_slabs = kHotSlabs2;
+    cfg.pre_pin_all = true;
+    cfg.reclaim_watermark_mb = yield_watermark_mb;
+    cfg.safe_watermark_mb = repin_floor_mb;
+    cfg.reclaim_batch_slabs = 64;   // 128 MiB per 20 ms cycle (>5 GB/s shedding rate)
+    cfg.monitor_poll_ms = 20;
+    cfg.enable_bg_daemon = true;
+
+    ep_pool = std::make_unique<elastic_pin::ElasticPinPool>(cfg);
+    pool_resident_mb = static_cast<double>(ep_pool->stats().pinned_slabs * 2);
   }
   std::cout << " ready (" << pool_resident_mb << " MiB resident)\n";
 
-  // Open CSV (write header if new or not appending)
   bool write_header = !opt.append || !std::filesystem::exists(opt.csv_path);
   std::ofstream csv(opt.csv_path, opt.append ? std::ios::app : std::ios::out);
   if (write_header) {
     csv << "mode,time_s,mem_avail_mb,pool_resident_mb,neighbor_alloc_mb,"
-           "neighbor_target_mb,neighbor_state,h2d_gbps,swap_used_mb,psi_some_pct\n";
+           "neighbor_target_mb,neighbor_state,h2d_gbps,max_batch_ms,swap_used_mb,psi_some_pct\n";
   }
-
-  // Watermarks for the reclaimable prototype
-  const double yield_watermark_mb = 3072.0;
-  const double repin_floor_mb = 4096.0;
-  constexpr size_t kBatchSlabs = 128; // 256 MiB per yield/repin step
 
   auto t_start = Clock::now();
   auto last_log = t_start;
@@ -343,13 +369,19 @@ int main(int argc, char** argv) {
   unsigned long long prev_psi_us = read_psi_some_total_us();
   size_t dma_idx = 0;
   double tick_bytes = 0.0;
+  double tick_max_batch_ms = 0.0;
+  std::vector<double> all_batch_ms;
+  all_batch_ms.reserve(5000);
+
   bool child_reaped = false;
   bool child_started = false;
   bool child_stopped = false;
+  bool recovery_queued = false;
   int final_state = NB_IDLE;
   long long peak_neighbor_mb = 0;
   double min_avail_mb = start_mi.mem_avail_mb;
   double sum_gbps = 0.0;
+  double min_gbps = 1e9;
   int gbps_samples = 0;
 
   while (true) {
@@ -366,7 +398,6 @@ int main(int argc, char** argv) {
       child_stopped = true;
     }
 
-    // Check if child exited or was OOM-killed
     if (!child_reaped) {
       int status = 0;
       pid_t r = waitpid(child_pid, &status, WNOHANG);
@@ -383,7 +414,9 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Reclaimable prototype: yield cold 2MB slabs fast on pressure, recover when safe
+    auto iter_t0 = Clock::now();
+
+    // M1 synchronous reclaim/repin (runs on main thread -> visible DMA stalls)
     if (opt.mode == "reclaimable") {
       MemInfo mi = read_meminfo();
       if (mi.mem_avail_mb < yield_watermark_mb && resident_slabs2 > kHotSlabs2) {
@@ -402,6 +435,16 @@ int main(int argc, char** argv) {
         pool_resident_mb = static_cast<double>(resident_slabs2 * 2);
         last_repin = now;
       }
+    } else if (opt.mode == "elastic_pin") {
+      // M2 non-blocking recovery trigger: hand cold slabs to background prepin worker
+      if (child_stopped && !recovery_queued && !ep_pool->pressure_active()) {
+        for (size_t i = kHotSlabs2; i < ep_pool->num_slabs(); ++i) {
+          if (ep_pool->slab_state(i) == elastic_pin::SlabState::RECLAIMED) {
+            ep_pool->prepin_async(i);
+          }
+        }
+        recovery_queued = true;
+      }
     }
 
     // Continuous 64 MiB hot-set H2D DMA loop
@@ -411,7 +454,7 @@ int main(int argc, char** argv) {
       CUDA_CHECK(cudaMemcpyAsync(d_buf, src, kChunk64M, cudaMemcpyHostToDevice, stream));
       CUDA_CHECK(cudaStreamSynchronize(stream));
       tick_bytes += static_cast<double>(kChunk64M);
-    } else {
+    } else if (opt.mode == "reclaimable") {
       size_t batch_start = (dma_idx * 32) % kHotSlabs2;
       for (size_t i = 0; i < 32; ++i) {
         void* src = slabs2[(batch_start + i) % kHotSlabs2].ptr;
@@ -420,14 +463,34 @@ int main(int argc, char** argv) {
       }
       CUDA_CHECK(cudaStreamSynchronize(stream));
       tick_bytes += static_cast<double>(kChunk64M);
+    } else {
+      size_t batch_start = (dma_idx * 32) % kHotSlabs2;
+      cudaStream_t ep_stream = ep_pool->h2d_stream();
+      for (size_t i = 0; i < 32; ++i) {
+        auto lease = ep_pool->acquire((batch_start + i) % kHotSlabs2);
+        void* dst = static_cast<char*>(d_buf) + i * kSlab2M;
+        CUDA_CHECK(cudaMemcpyAsync(dst, lease.data(), kSlab2M, cudaMemcpyHostToDevice, ep_stream));
+        lease.release_on_stream(ep_stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(ep_stream));
+      ep_pool->poll_events();
+      tick_bytes += static_cast<double>(kChunk64M);
     }
+
+    double batch_ms = std::chrono::duration<double, std::milli>(Clock::now() - iter_t0).count();
+    all_batch_ms.push_back(batch_ms);
+    if (batch_ms > tick_max_batch_ms) tick_max_batch_ms = batch_ms;
     ++dma_idx;
 
-    double dt_ms = std::chrono::duration<double, std::milli>(now - last_log).count();
+    auto log_now = Clock::now();
+    double dt_ms = std::chrono::duration<double, std::milli>(log_now - last_log).count();
     if (dt_ms >= 200.0) {
       double dt_s = dt_ms / 1000.0;
       double gbps = (tick_bytes / 1e9) / dt_s;
       MemInfo mi = read_meminfo();
+      if (opt.mode == "elastic_pin") {
+        pool_resident_mb = static_cast<double>(ep_pool->stats().pinned_slabs * 2);
+      }
       unsigned long long cur_psi = read_psi_some_total_us();
       double psi_pct = static_cast<double>(cur_psi - prev_psi_us) / (dt_ms * 1000.0) * 100.0;
       prev_psi_us = cur_psi;
@@ -439,6 +502,7 @@ int main(int argc, char** argv) {
       if (mi.mem_avail_mb < min_avail_mb) min_avail_mb = mi.mem_avail_mb;
 
       sum_gbps += gbps;
+      if (gbps < min_gbps) min_gbps = gbps;
       ++gbps_samples;
 
       csv << std::fixed
@@ -450,15 +514,16 @@ int main(int argc, char** argv) {
           << opt.neighbor_mb << ","
           << state_name(nb_state) << ","
           << std::setprecision(2) << gbps << ","
+          << std::setprecision(2) << tick_max_batch_ms << ","
           << std::setprecision(1) << mi.swap_used_mb << ","
           << std::setprecision(2) << psi_pct << "\n";
 
       tick_bytes = 0.0;
-      last_log = now;
+      tick_max_batch_ms = 0.0;
+      last_log = log_now;
     }
   }
 
-  // Ensure child terminates cleanly
   __atomic_store_n(&sh->cmd, 2, __ATOMIC_RELEASE);
   if (!child_reaped) {
     int status = 0;
@@ -471,13 +536,43 @@ int main(int argc, char** argv) {
   }
 
   double avg_gbps = (gbps_samples > 0) ? (sum_gbps / gbps_samples) : 0.0;
+  double p50_ms = percentile(all_batch_ms, 50.0);
+  double p99_ms = percentile(all_batch_ms, 99.0);
+  double max_ms = all_batch_ms.empty() ? 0.0 : *std::max_element(all_batch_ms.begin(), all_batch_ms.end());
+
   std::cout << "  [Summary] mode=" << opt.mode
-            << " | neighbor_peak=" << peak_neighbor_mb << "/" << opt.neighbor_mb << " MiB"
-            << " | status=" << state_name(final_state)
-            << " | min_MemAvail=" << std::fixed << std::setprecision(0) << min_avail_mb << " MiB"
-            << " | avg_H2D=" << std::setprecision(2) << avg_gbps << " GB/s\n\n";
+            << " | neighbor=" << peak_neighbor_mb << "/" << opt.neighbor_mb << " MiB"
+            << " | min_Avail=" << std::fixed << std::setprecision(0) << min_avail_mb << " MiB"
+            << " | H2D avg/min=" << std::setprecision(2) << avg_gbps << "/" << min_gbps << " GB/s"
+            << " | 64MiB batch P50/P99/Max=" << p50_ms << "/" << p99_ms << "/" << max_ms << " ms\n";
+
+  if (ep_pool) {
+    auto st = ep_pool->stats();
+    std::cout << "  [libelasticpin] cache_hits=" << st.cache_hits
+              << " | demand_pins=" << st.demand_pins
+              << " | bg_reclaims=" << st.bg_reclaims
+              << " | init_pins=" << st.init_pins << " | bg_prepins=" << st.bg_prepins
+              << " | dma_leases=" << st.dma_leases
+              << " | psi_wakeups=" << st.psi_wakeups
+              << " | psi_mode=" << (st.psi_epoll_active ? "EPOLLPRI" : "POLL_FALLBACK") << "\n";
+  }
+  std::cout << "\n";
+
+  if (!opt.summary_csv_path.empty()) {
+    bool write_sum_hdr = !opt.append || !std::filesystem::exists(opt.summary_csv_path);
+    std::ofstream scsv(opt.summary_csv_path, opt.append ? std::ios::app : std::ios::out);
+    if (write_sum_hdr) {
+      scsv << "mode,neighbor_peak_mb,neighbor_target_mb,min_avail_mb,"
+              "avg_h2d_gbps,min_h2d_gbps,batch_p50_ms,batch_p99_ms,batch_max_ms\n";
+    }
+    scsv << opt.mode << "," << peak_neighbor_mb << "," << opt.neighbor_mb << ","
+         << std::fixed << std::setprecision(1) << min_avail_mb << ","
+         << std::setprecision(3) << avg_gbps << "," << min_gbps << ","
+         << p50_ms << "," << p99_ms << "," << max_ms << "\n";
+  }
 
   // Cleanup
+  ep_pool.reset();
   for (void* p : chunks64) {
     if (opt.mode == "static_pinned") CUDA_CHECK(cudaFreeHost(p));
     else std::free(p);

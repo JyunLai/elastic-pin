@@ -2,9 +2,9 @@
 
 **A Lease-Based Elastic Pinned Host Memory Manager for Multi-Model LLM Offloading**
 
-[![Status](https://img.shields.io/badge/status-Milestone%201%20Complete-brightgreen)](#roadmap)
+[![Status](https://img.shields.io/badge/status-Milestone%202%20Complete-brightgreen)](#roadmap)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20CUDA-blue)](#testbed-configuration)
-[![Language](https://img.shields.io/badge/language-C%2B%2B20%20%7C%20CUDA-orange)](#quick-start-reproduce-milestone-1)
+[![Language](https://img.shields.io/badge/language-C%2B%2B20%20%7C%20CUDA-orange)](#quick-start)
 
 ---
 
@@ -35,8 +35,6 @@ Before implementing the core library, Milestone 1 establishes bare-metal microbe
 | **OS / Driver / CUDA** | Ubuntu Server 24.04 LTS, `nvidia-open` 620.70.10, CUDA 13.5 (`nvcc` 13.5.79), GCC 13.3.0 |
 | **Linux THP Policy** | `enabled: [madvise]`, `defrag: [madvise]` |
 
----
-
 ### Finding 1: Pageable Memory Collapses Full-Duplex PCIe Bandwidth by 2.69×
 
 While single-direction H2D/D2H bandwidth drops by ~35% on pageable buffers, **simultaneous bidirectional transfer (loading Model B weights while offloading Model A KV cache) degrades by 2.69×** (8.19 GB/s vs. 22.02 GB/s). Because `cudaMemcpyAsync` on pageable host memory falls back to host-side staging, independent H2D and D2H CUDA streams are serialized and fail to exploit PCIe 3.0 x16 full-duplex hardware.
@@ -47,8 +45,6 @@ While single-direction H2D/D2H bandwidth drops by ~35% on pageable buffers, **si
 | **Pinned (`cudaHostAlloc`)** | **12.51 (1.48×)** | **13.14 (1.65×)** | **22.02 (2.69×)** |
 
 ![PCIe Bandwidth Comparison](results/plots/01_bandwidth_comparison.png)
-
----
 
 ### Finding 2: 2 MB THP (`MADV_HUGEPAGE`) Cuts Pinning Overhead by Up to 2.44× Without Page Splitting
 
@@ -70,21 +66,47 @@ Sweeping `cudaHostRegister` / `cudaHostUnregister` latency across chunk sizes sh
 ![Register Latency Sweep](results/plots/02_register_latency_sweep.png)
 ![Hugepage Comparison](results/plots/03_hugepage_comparison.png)
 
+### Finding 3: Synchronous Reclamation Unlocks Coexistence, but Stalls Live DMA
+
+In our initial Milestone 1 contention prototype, shedding cold 2 MB slabs synchronously on the main DMA thread allowed a competing neighbor to claim 100% of its requested memory, but introduced severe throughput dips (down to **4.63 GB/s**) and **42.9 ms** tail stalls during reclamation and re-pinning—motivating the asynchronous architecture of Milestone 2.
+
+![Milestone 1 Memory Contention Timeline](results/plots/04_pressure_timeline.png)
+
 ---
 
-### Finding 3: Elastic 2 MB Reclamation Unlocks 100% Coexistence at ~95% Pinned Speed
+## Milestone 2: `libelasticpin` Core C++20 Library
 
-To evaluate memory contention safely, an 8,256 MiB host cache pool continuously streams a 512 MiB hot working set over PCIe H2D while a competing process requests 8,832 MiB between `t = 4s` and `t = 16s` (with a 1,024 MiB safety floor to avoid hanging headless SSH):
+`libelasticpin` moves all heavy kernel/driver operations (`cudaHostRegister`, `cudaHostUnregister`, `MADV_DONTNEED`) completely off the inference critical path using a lock-decoupled 5-state machine:
 
-| Mode | Competing Neighbor Memory Obtained | Min System `MemAvailable` | Avg Hot-Set H2D |
-| :--- | :---: | :---: | :---: |
-| `static_pinned` | 5,376 / 8,832 MiB (60.9% — starved) | 894 MiB | 12.52 GB/s |
-| `pageable` | 5,376 / 8,832 MiB (60.9% — dirty anon pages stuck) | 981 MiB | 8.20 GB/s |
-| **`reclaimable` (2 MB THP Prototype)** | **8,832 / 8,832 MiB (100.0%)** | **3,089 MiB** | **11.88 GB/s (95% of pinned, 1.45× of pageable)** |
+```text
+                acquire() (hit: 1.3 us)
+  [RECLAIMED] ◄──────────────────────────► [SOFT_PINNED] ◄───► [ACTIVE_DMA]
+       │  ▲     reclaim_thread (outside       ▲  (LRU list)     (active_leases > 0
+       │  │     mutex: Unreg + MADV_DONTNEED) │                  or pending cudaEvent;
+       ▼  │                                   │                  immune to reclaim)
+   [PINNING] ──► (paced prepin_thread) ───────┘
+```
 
-> **Why Milestone 2 Needs Async Background Reclamation:** In the bottom panel below, the green curve (`reclaimable`) shows brief throughput dips to ~7–9 GB/s around `t = 6–10s` and `t = 16–17.5s`. This occurs because the Milestone 1 prototype runs `yield_slab_2m` and `repin_slab_2m` synchronously on the main DMA thread. Moving reclamation and pre-pinning into an asynchronous Linux PSI (`epoll`) background thread in Milestone 2 will eliminate these stalls completely.
+### Key Architectural Mechanisms
+* **Single Contiguous 2 MB THP Arena:** Reserves one 2 MB-aligned virtual region via `mmap` + `MADV_HUGEPAGE` (verified 64.0 / 64.0 MiB `AnonHugePages` retention in unit tests), keeping kernel VMA count at 1.
+* **Non-Blocking `cudaEvent` Lease Tracking:** `SlabLease::release_on_stream(stream)` records a reusable non-timing `cudaEvent_t` and returns immediately; the slab stays `ACTIVE_DMA` (immune to reclamation) until the GPU finishes the transfer.
+* **Linux PSI Monitor with Hysteresis:** Uses native `EPOLLPRI` on `/proc/pressure/memory` when permitted (`CAP_SYS_RESOURCE` or delegated cgroup v2), with automatic 20 ms fallback polling of PSI `total=` deltas and `MemAvailable`.
+* **Paced Background Pre-Pinning:** Hides cold demand-pin latency (**261.6 µs → 1.3 µs, 208.1× faster**) while burst-pacing recovery (2 slabs / 1 ms) to prevent Linux `mmap_lock` and NVIDIA driver lock contention against live DMA.
 
-![Memory Contention Timeline](results/plots/04_pressure_timeline.png)
+### 4-Way Contention Benchmark (8,064 MiB Pool vs. 8,576 MiB Competing Neighbor)
+
+| Mode | Neighbor Memory Obtained | Min `MemAvailable` | H2D Avg / Min (GB/s) | 64 MiB Batch Latency (P50 / P99 / Max) |
+| :--- | :---: | :---: | :---: | :---: |
+| `static_pinned` | 5,248 / 8,576 MiB (61.2% — starved) | 900 MiB | **12.52 / 12.27** | **5.34 / 5.63 / 6.16 ms** |
+| `pageable` | 5,376 / 8,576 MiB (62.7% — stuck) | 1,003 MiB | 8.18 / 7.58 | 8.04 / 10.00 / 10.60 ms |
+| `reclaimable` (M1 Sync) | **8,576 / 8,576 MiB (100%)** | **3,074 MiB** | 11.93 / 4.63 | 5.39 / 11.23 / 42.87 ms |
+| **`elastic_pin` (M2 `libelasticpin`)** | **8,576 / 8,576 MiB (100%)** | **3,037 MiB** | **12.27 / 11.70** | **5.38 / 7.05 / 8.10 ms** |
+
+* **5.29× Lower Worst-Case Stall:** Cuts peak 64 MiB DMA batch latency from **42.87 ms** (M1 sync) down to **8.10 ms**—beating even `pageable` (10.60 ms).
+* **98.0% of Static Pinned Throughput + 100% Coexistence:** Sustains **12.27 GB/s** average (**11.70 GB/s** minimum, 2.53× higher floor than M1) with **128,704 cache hits / 0 demand pins** and exact slab accounting (`init_pins=4032`, `bg_reclaims=2688`, `bg_prepins=2688`).
+
+![Milestone 2 Contention Timeline](results/plots/05_m2_pressure_timeline.png)
+![Milestone 2 Stall Jitter Comparison](results/plots/06_m2_stall_jitter.png)
 
 ---
 
@@ -94,33 +116,38 @@ To evaluate memory contention safely, an 8,256 MiB host cache pool continuously 
   - [x] Pageable vs. Pinned H2D / D2H / Bidirectional PCIe benchmarks
   - [x] Chunk-size sweep & 2 MB THP (`MADV_HUGEPAGE`) pinning latency + retention verification
   - [x] Competing-neighbor memory contention timeline & automated plotting pipeline
-- [ ] **Milestone 2: `libelasticpin` Core C++20 Library**
-  - [ ] 2 MB THP slab allocator with `Active-DMA` / `Soft-Pinned` / `Reclaimed` state machine
-  - [ ] Non-blocking `cudaEvent` lease tracking & dual H2D/D2H async DMA streams
-  - [ ] Background reclamation daemon driven by Linux PSI (`/proc/pressure/memory` via `epoll`)
-  - [ ] Sliding-window background pre-pinning to hide `cudaHostRegister` latency off the critical path
+- [x] **Milestone 2: `libelasticpin` Core C++20 Library**
+  - [x] 2 MB THP contiguous slab allocator with 5-state machine (`RECLAIMED` / `PINNING` / `SOFT_PINNED` / `ACTIVE_DMA` / `RECLAIMING`)
+  - [x] Non-blocking `cudaEvent` lease tracking & dual H2D/D2H async DMA streams
+  - [x] Background reclamation daemon driven by Linux PSI (`EPOLLPRI` + fallback polling)
+  - [x] Paced background pre-pinning to eliminate `mmap_lock` / driver contention
 - [ ] **Milestone 3: Multi-Model Demo & Profiling**
   - [ ] `pybind11` Python bindings (or standalone `io_uring` + `.safetensors` + cuBLAS streamer)
   - [ ] Multi-model switching under memory contention + NVIDIA Nsight Systems (`nsys`) timeline captures
 
 ---
 
-## Quick Start: Reproduce Milestone 1
+## Quick Start
 
 ### Prerequisites
 * Linux kernel with THP (`madvise`) and PSI (`/proc/pressure/memory`) enabled
 * NVIDIA GPU + CUDA Toolkit (`nvcc`), CMake >= 3.24, Ninja, GCC (C++20), `python3-matplotlib`
-* Unlimited `memlock` (`ulimit -l` should print `unlimited` so large pinned pools can be allocated)
+* Unlimited `memlock` (`ulimit -l` should print `unlimited`)
 
-### Build, Run & Plot
+### Build, Test & Benchmark
 ```bash
 git clone https://github.com/JyunLai/elastic-pin.git
 cd elastic-pin
 
-# Run all Milestone 1 benchmarks (safe floor enabled by default) and generate plots
+# 1. Build libelasticpin, unit tests, and benchmarks
+cmake -B build -G Ninja && cmake --build build
+
+# 2. Run Milestone 2 core unit tests (THP retention, ACTIVE_DMA safety, cudaEvent roundtrip, pre-pin speedup)
+./build/test_slab_pool
+
+# 3. Reproduce Milestone 1 & Milestone 2 benchmarks and regenerate all plots
 ./scripts/run_m1_benchmarks.sh
+./scripts/run_m2_benchmarks.sh
 ```
 
 Generated CSVs and 180 DPI charts are written to `results/` and `results/plots/`.
-
-> *(Optional)* To observe an actual Linux OOM kill (`SIGKILL`) on the competing neighbor process (which sets its own `oom_score_adj = +1000` to protect SSH), run `./scripts/run_m1_benchmarks.sh --real-oom`.

@@ -1,0 +1,5 @@
+mode,neighbor_peak_mb,neighbor_target_mb,min_avail_mb,avg_h2d_gbps,min_h2d_gbps,batch_p50_ms,batch_p99_ms,batch_max_ms
+static_pinned,5248,8576,900.0,12.521,12.273,5.341,5.626,6.164
+pageable,5376,8576,1003.2,8.185,7.579,8.040,10.004,10.598
+reclaimable,8576,8576,3074.2,11.931,4.631,5.385,11.225,42.869
+elastic_pin,8576,8576,3037.5,12.268,11.698,5.375,7.055,8.102
