@@ -1,0 +1,6 @@
+scenario,mode,lookahead,layers_total,total_ms,model_a_ms,model_b_ms,avg_layer_ms,eff_bidir_gbps,demand_pins,bg_prepins,cache_hits
+steady,pageable,1,96,863.238,0.000,0.000,8.992,7.463,0,0,0
+steady,static_pinned,1,96,506.333,0.000,0.000,5.274,12.724,0,0,0
+steady,elastic_pin,1,96,507.830,0.000,0.000,5.290,12.686,0,0,3072
+cold_switch,elastic_pin,0,48,279.588,126.955,152.633,5.825,11.521,384,0,1152
+cold_switch,elastic_pin,1,48,254.679,127.716,126.963,5.306,12.648,0,384,1536

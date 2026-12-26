@@ -42,3 +42,11 @@ target_compile_options(test_slab_pool PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>
 )
+
+# --- Milestone 3 Multi-Model Streaming Demo (cuBLAS + NVTX3) ---
+add_executable(multi_model_demo demos/multi_model_demo.cu)
+target_link_libraries(multi_model_demo PRIVATE elasticpin CUDA::cublas ${CMAKE_DL_LIBS})
+target_compile_options(multi_model_demo PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3>
+)
