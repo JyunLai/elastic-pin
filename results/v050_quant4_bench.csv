@@ -1,0 +1,6 @@
+model,dtype,config,backend,policy,resident_layers,streamed_layers,arena_gib,compression_ratio,generated_tokens,elapsed_sec,tokens_per_sec,streamed_gb,eff_h2d_gbps,peak_vram_mb,hit_rate_pct,cache_hits,demand_pins,bg_reclaims,bg_fadvise_slabs,dma_leases,pinned_mb,mem_avail_mb,sha8
+Qwen/Qwen2.5-7B-Instruct,nf4,0,elastic_pin,cyclic_min,0,28,3.279,3.706,32,10.397,3.078,110.95,10.67,2462.2,99.92,53715,45,64,0,896,3360.0,10281.6,b1459e66
+Qwen/Qwen2.5-7B-Instruct,nf4,auto,elastic_pin,cyclic_min,16,12,3.279,3.706,32,5.701,5.613,47.55,8.34,4351.7,100.0,23040,0,0,0,384,1440.0,12308.6,b1459e66
+Qwen/Qwen2.5-14B-Instruct,nf4,0,elastic_pin,cyclic_min,0,48,6.562,3.751,32,21.029,1.522,224.66,10.68,3412.0,99.97,107487,33,192,34,1536,6720.0,7237.3,e71a6454
+Qwen/Qwen2.5-14B-Instruct,nf4,auto,elastic_pin,cyclic_min,7,41,6.562,3.751,32,18.326,1.746,191.9,10.47,4392.0,100.0,91840,0,64,0,1312,5740.0,7794.1,e71a6454
+Qwen/Qwen2.5-14B-Instruct,fp16,0,elastic_pin,cyclic_min,0,48,24.655,1.0,8,95.251,0.084,211.41,2.22,4045.8,46.33,46790,54202,54304,55672,384,11808.0,1296.1,01c4dda2

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0
+
+- **Zero-Dependency NF4 (g64) Quantized Streaming (`python/elastic_pin/quant4.py`):** Added 4-bit NormalFloat group-wise quantization (`group_size=64`) packed into 2 MiB-aligned arenas with a custom Triton W4A16 GEMV kernel for Turing (SM 7.5) and automatic FP16 cuBLAS fallback for prefill, shrinking layer footprint by **3.71x–3.75x**.
+- **Large-File Virtual Mapping Fix (`MAP_NORESERVE` in `src/slab_pool.cpp`):** Added `MAP_NORESERVE` to `MAP_PRIVATE | MAP_FIXED` and anonymous `mmap` calls so arenas exceeding physical RAM + Swap (e.g. 24.66 GiB FP16 on 15 GiB RAM + 4 GiB Swap) map cleanly under Linux default `overcommit_memory=0`.
+- **Benchmarks (`GTX 1660 Ti 6 GiB VRAM / 15 GiB RAM`, `CYCLIC_MIN`):**
+  - `Qwen2.5-7B-Instruct` NF4 (`3.28 GiB`, 3.71x smaller): `cfg=0` reached **3.08 tok/s** (99.92% hit rate, 10.67 GB/s H2D, **3.80x** vs FP16 `0R`); `cfg=auto` (`16R+12S`) reached **5.61 tok/s** (100.00% hit rate, **5.79x** vs FP16 `auto`).
+  - `Qwen2.5-14B-Instruct` NF4 (`6.56 GiB`, 3.75x smaller): `cfg=0` reached **1.52 tok/s** (99.97% hit rate, 10.68 GB/s H2D); `cfg=auto` (`7R+41S`) reached **1.75 tok/s** (100.00% hit rate, **20.8x** vs 14B FP16).
+  - `Qwen2.5-14B-Instruct` FP16 Overload (`24.66 GiB`, 1.64x Host RAM): survived zero-OOM at **0.084 tok/s** with **46.33%** hit rate (vs 46.77% theoretical `CYCLIC_MIN` bound) while holding `MemAvail` at **1,296 MiB** (~8% safety watermark).
+- **Tests, Benchmark & Visualization:** Added `tests/test_quant4.py`, `scripts/bench_quant4.py`, `scripts/plot_v050_quant4.py`, and `docs/assets/v050_quant4_comparison.png`.
+
 ## v0.4.0
 
 - **Single-Command Packaging (`scikit-build-core`):** Migrated `pyproject.toml` to `scikit-build-core` with integrated CMake build support (`pip install ".[llm,dev]"`).

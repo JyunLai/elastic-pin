@@ -228,7 +228,7 @@ ElasticPinPool::ElasticPinPool(const PoolConfig& cfg)
 
   if (cfg_.backing_mode == BackingMode::FILE_BACKED_READONLY) {
     raw_mmap_ = ::mmap(nullptr, raw_mmap_len_, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (raw_mmap_ == MAP_FAILED) {
       raw_mmap_ = nullptr;
       throw std::runtime_error("mmap PROT_NONE reservation failed for file-backed pool");
@@ -240,7 +240,7 @@ ElasticPinPool::ElasticPinPool(const PoolConfig& cfg)
     const int map_prot = use_readonly_register_ ? PROT_READ : (PROT_READ | PROT_WRITE);
     const size_t file_map_len = align_up(total_valid_bytes_, os_page_size);
     void* mapped = ::mmap(aligned_base_, file_map_len, map_prot,
-                          MAP_PRIVATE | MAP_FIXED, backing_fd_,
+                          MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, backing_fd_,
                           static_cast<off_t>(cfg_.backing_file_offset));
     if (mapped == MAP_FAILED) {
       ::munmap(raw_mmap_, raw_mmap_len_);
@@ -251,7 +251,7 @@ ElasticPinPool::ElasticPinPool(const PoolConfig& cfg)
     ::madvise(aligned_base_, file_map_len, MADV_HUGEPAGE);
   } else {
     raw_mmap_ = ::mmap(nullptr, raw_mmap_len_, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (raw_mmap_ == MAP_FAILED) {
       raw_mmap_ = nullptr;
       throw std::runtime_error("mmap failed for ElasticPinPool virtual arena");

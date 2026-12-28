@@ -53,6 +53,25 @@ flowchart LR
 * **Calibrated Adaptive Watermarks:** Automatically detects GPU/Host hardware and sets `reclaim_watermark = clamp(8% * HostRAM, 1024, 2048)` MiB with a `+512 MiB` hysteresis band alongside Linux PSI stall monitoring.
 * **Portable C ABI & PyTorch Engine:** Clean C API (`include/elastic_pin/c_api.h`) with zero-copy ctypes bindings, `scikit-build-core` packaging, and a drop-in HuggingFace LLM streaming engine (`ElasticModelEngine`).
 
+## NF4 Quantized Streaming & 14B Overload Survival (`v0.5.0`)
+
+To break past PCIe 3.0's physical bandwidth ceiling on 6 GiB consumer GPUs, `v0.5.0` introduces zero-dependency **4-bit NormalFloat (`nf4`, `group_size=64`)** 2 MiB-aligned arena packing with a Turing-compatible (SM 7.5) **Triton W4A16 GEMV kernel** (auto-falling back to cuBLAS FP16 for prefill), plus `MAP_NORESERVE` virtual mapping for models larger than total Host RAM + Swap.
+
+![v0.5.0 NF4 Quantized Streaming & 14B Overload Comparison](docs/assets/v050_quant4_comparison.png)
+
+| Model | Dtype / Config | Layers (R+S) | Arena Size | Decode Speed | Eff. H2D | Hit Rate | Peak VRAM | MemAvail |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen2.5-7B-Instruct` | FP16 / `0` *(v0.3.2)* | `0R + 28S` | 12.15 GiB | 0.81 tok/s | 10.60 GB/s | 96.01% | — | — |
+| `Qwen2.5-7B-Instruct` | FP16 / `auto` *(v0.3.2)* | `2R + 26S` | 12.15 GiB | 0.97 tok/s | 11.70 GB/s | 99.62% | — | — |
+| `Qwen2.5-7B-Instruct` | **NF4 / `0`** | `0R + 28S` | **3.28 GiB** *(3.71×)* | **3.08 tok/s** *(3.80×)* | 10.67 GB/s | 99.92% | 2,462 MiB | 10,282 MiB |
+| `Qwen2.5-7B-Instruct` | **NF4 / `auto`** | `16R + 12S` | **3.28 GiB** *(3.71×)* | **5.61 tok/s** *(5.79×)* | 8.34 GB/s | **100.00%** | 4,352 MiB | 12,309 MiB |
+| `Qwen2.5-14B-Instruct` | FP16 / `0` *(Overload)* | `0R + 48S` | **24.66 GiB** *(1.64× RAM)* | 0.084 tok/s | 2.22 GB/s | **46.33%** | 4,046 MiB | **1,296 MiB** *(0 OOM)* |
+| `Qwen2.5-14B-Instruct` | **NF4 / `0`** | `0R + 48S` | **6.56 GiB** *(3.75×)* | **1.52 tok/s** *(18.1×)* | **10.68 GB/s** | 99.97% | 3,412 MiB | 7,237 MiB |
+| `Qwen2.5-14B-Instruct` | **NF4 / `auto`** | `7R + 41S` | **6.56 GiB** *(3.75×)* | **1.75 tok/s** *(20.8×)* | 10.47 GB/s | **100.00%** | 4,392 MiB | 7,794 MiB |
+
+* **Near-Theoretical `CYCLIC_MIN` Efficiency:** Under 24.66 GiB FP16 overload on a 15 GiB host, the pool pinned `11.53 GiB` (46.77% of the arena) and achieved a **46.33%** hit rate while holding `MemAvail` at the 8% safety watermark (`1,296 MiB`) with zero OOM kills.
+* **PCIe 3.0 Saturation + 20.8× Net Speedup:** Compressing 14B from 24.66 GiB to 6.56 GiB eliminates CoW re-pinning stalls (`54,202 → 0` demand pins) and saturates PCIe 3.0 at `10.68 GB/s`, lifting 14B decode from `0.084` to **`1.75 tok/s`**.
+
 ## Live OOM Survival & Automatic Recovery (`v0.3.3`)
 
 Static CUDA pinned memory (`cudaHostAlloc` / PyTorch `pin_memory`) cannot be paged out by the OS; when another process suddenly demands host RAM, the system hits OOM-killer or freezes.
@@ -143,6 +162,25 @@ python scripts/bench_ablation_pressure.py \
 python scripts/plot_phase1_v033.py
 python scripts/plot_benchmarks.py
 ```
+
+### 4. Reproduce `v0.5.0` NF4 & 14B Benchmarks
+
+```bash
+# Qwen2.5-7B / 14B NF4 quantized streaming & 14B FP16 overload survival
+PYTHONPATH=python python scripts/bench_quant4.py --model Qwen/Qwen2.5-7B-Instruct --dtype nf4 --resident-layers auto
+PYTHONPATH=python python scripts/bench_quant4.py --model Qwen/Qwen2.5-14B-Instruct --dtype nf4 --resident-layers auto
+PYTHONPATH=python python scripts/plot_v050_quant4.py
+```
+
+## Roadmap (`v0.6.0 → v1.0.0`)
+
+| Version | Milestone | Key Deliverables |
+| :---: | :--- | :--- |
+| **`v0.6.0`** | **P0 · `WeightCodec` Plugin Interface** | Decouple format packing/binding/compute (`pack` / `bind` / `compute`), FP32 pre-quantization staging, and zero-repack streaming for pre-quantized formats (AWQ / GGUF). |
+| **`v0.7.0`** | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
+| **`v0.8.0`** | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
+| **`v0.9.0`** | **P2 · MoE Expert Slab Cache & Multi-Arch Dispatch** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier VRAM/Pinned/CPU expert dispatch, and hardware-aware SM 7.5 / 8.x / 9.x+ kernels. |
+| **`v1.0.0`** | **P3 · Ecosystem Integration & Serving** | One-line `diffusers` / `accelerate` hooks, cross-platform pressure fallback, and `elastic-pin serve` (OpenAI-compatible `/v1/chat/completions` + `/metrics`). |
 
 ## Documentation
 
