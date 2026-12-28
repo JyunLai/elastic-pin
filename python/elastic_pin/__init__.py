@@ -1,11 +1,19 @@
-from .engine import ElasticModelEngine, load_elastic_model
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 
+__version__ = "0.4.0"
+
 __all__ = [
+    "__version__",
     "ElasticPinPool",
-    "ElasticModelEngine",
     "HardwareInfo",
     "PoolStats",
     "detect_hardware",
-    "load_elastic_model",
 ]
+
+try:
+    from .engine import ElasticModelEngine, load_elastic_model
+
+    __all__.extend(["ElasticModelEngine", "load_elastic_model"])
+except ImportError:
+    ElasticModelEngine = None
+    load_elastic_model = None

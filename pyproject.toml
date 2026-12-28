@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.9", "ninja", "cmake>=3.18"]
+requires = ["scikit-build-core>=0.9", "ninja", "cmake>=3.24"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -30,10 +30,13 @@ dev = [
 elastic-pin = "elastic_pin.cli:main"
 
 [tool.scikit-build]
-cmake.version = ">=3.18"
+cmake.version = ">=3.24"
 wheel.packages = ["python/elastic_pin"]
 build-dir = "build/{wheel_tag}"
 cmake.args = [
     "-DCMAKE_BUILD_TYPE=Release",
+    "-DELASTICPIN_BUILD_TESTS=OFF",
+    "-DELASTICPIN_BUILD_BENCHMARKS=OFF",
+    "-DELASTICPIN_BUILD_DEMOS=OFF",
 ]
 install.components = ["elastic_pin_runtime"]

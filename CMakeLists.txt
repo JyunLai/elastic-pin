@@ -93,3 +93,9 @@ install(TARGETS elasticpin elasticpin_shared
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY include/elastic_pin DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# Python wheel runtime component (used by scikit-build-core)
+install(TARGETS elasticpin_shared
+    LIBRARY DESTINATION elastic_pin/_lib
+    COMPONENT elastic_pin_runtime
+)
