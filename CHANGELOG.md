@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0
+
+- **Pluggable `WeightCodec` Plugin Architecture (`python/elastic_pin/codecs/`):** Extracted format-specific packing, skeleton configuration, submodule replacement, and zero-copy slot binding out of `packer.py` and `engine.py` into `WeightCodec` / `LayerBinding` (`base.py`, `dense.py`, `nf4.py`, `awq.py`) with a decorator-based `register_codec()` registry and automatic `config.json` detection. Preserves exact `v0.5.0` SHA-256 arena cache keys for zero-rebuild upgrades.
+- **Zero-Dependency AutoAWQ GEMM Streaming (`codecs/awq.py`):** Added zero-repack streaming of pre-quantized 4-bit AutoAWQ (`version="gemm"`, `zero_point=True`) checkpoints without requiring `autoawq`. Includes factored Triton W4A16 decode GEMV (`M <= 4`) and zero-transpose `[K, N]` scratch-buffer prefill kernels targeting Turing (SM 7.5).
+- **FP32 Pre-Quantization Staging (`codecs/nf4.py`):** Staged weights to `torch.float32` prior to `quantize_nf4_groupwise` to avoid premature FP16 clamping on BF16/FP32 source checkpoints.
+- **Benchmarks (`Qwen2.5-7B-Instruct` on GTX 1660 Ti 6 GiB / 15 GiB RAM):**
+  - `AWQCodec` (`awq_g128`, `3.17 GiB`, **3.83x** smaller, 4.9s cold pack / 2.16s warm load): `0R+28S` reached **3.14 tok/s** (100.00% hit rate, 10.65 GB/s H2D, **3.88x** vs FP16 `0R`); `auto` (`17R+11S`) reached **5.79 tok/s** (99.98% hit rate, 1,276 MiB pinned, **5.97x** vs FP16 `auto`).
+  - `NF4Codec` (`nf4_g64`, `3.28 GiB`, 3.71x smaller): `0R+28S` reached **3.02 tok/s** (99.70% hit rate); `auto` (`16R+12S`) reached **5.32 tok/s** (99.54% hit rate).
+- **Tests, Benchmarks & Visualization:** Added `tests/test_codec_interface.py`, `tests/test_awq.py`, `scripts/bench_codecs.py`, `scripts/plot_v060_codecs.py`, and `docs/assets/v060_codec_comparison.png`.
+
 ## v0.5.0
 
 - **Zero-Dependency NF4 (g64) Quantized Streaming (`python/elastic_pin/quant4.py`):** Added 4-bit NormalFloat group-wise quantization (`group_size=64`) packed into 2 MiB-aligned arenas with a custom Triton W4A16 GEMV kernel for Turing (SM 7.5) and automatic FP16 cuBLAS fallback for prefill, shrinking layer footprint by **3.71x–3.75x**.

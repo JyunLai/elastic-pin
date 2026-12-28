@@ -53,6 +53,30 @@ flowchart LR
 * **Calibrated Adaptive Watermarks:** Automatically detects GPU/Host hardware and sets `reclaim_watermark = clamp(8% * HostRAM, 1024, 2048)` MiB with a `+512 MiB` hysteresis band alongside Linux PSI stall monitoring.
 * **Portable C ABI & PyTorch Engine:** Clean C API (`include/elastic_pin/c_api.h`) with zero-copy ctypes bindings, `scikit-build-core` packaging, and a drop-in HuggingFace LLM streaming engine (`ElasticModelEngine`).
 
+## Pluggable `WeightCodec` & Zero-Repack AWQ (`v0.6.0`)
+
+`v0.6.0` decouples weight storage, packing, and compute kernels from the core slab pool via the **`WeightCodec` / `LayerBinding` plugin interface** (`python/elastic_pin/codecs/`). Passing `dtype="auto"` automatically inspects `config.json`, selects the matching codec (such as `AWQCodec` for pre-quantized AutoAWQ GEMM models), and streams native `qweight`/`qzeros`/`scales` straight into 2 MiB-aligned slabs **without installing `autoawq` or repacking weights**.
+
+![v0.6.0 WeightCodec Comparison (FP16 vs NF4 vs AWQ)](docs/assets/v060_codec_comparison.png)
+
+| Codec / Format (`Qwen2.5-7B`) | Layers (R+S) | Arena Size | Decode Speed | Eff. H2D | Hit Rate (`dpins`) | Peak VRAM | Pinned RAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| FP16 `DenseCodec` *(v0.3.2)* | `0R + 28S` | 12.15 GiB | 0.81 tok/s | 10.60 GB/s | 96.01% | — | 12,046 MiB |
+| FP16 `DenseCodec` *(v0.3.2)* | `2R + 26S` (`auto`) | 12.15 GiB | 0.97 tok/s | 11.70 GB/s | 99.62% | — | 11,532 MiB |
+| **NF4 g64** `NF4Codec` | `0R + 28S` | 3.28 GiB *(3.71×)* | 3.02 tok/s *(3.73×)* | 10.48 GB/s | 99.70% (`160`) | 2,462 MiB | 3,360 MiB |
+| **NF4 g64** `NF4Codec` | `16R + 12S` (`auto`) | 3.28 GiB *(3.71×)* | 5.32 tok/s *(5.49×)* | 7.91 GB/s | 99.54% (`105`) | 4,352 MiB | 1,440 MiB |
+| **AWQ g128** `AWQCodec` | `0R + 28S` | **3.17 GiB** *(3.83×)* | **3.14 tok/s** *(3.88×)* | **10.65 GB/s** | **100.00%** (`0`) | **2,458 MiB** | **3,248 MiB** |
+| **AWQ g128** `AWQCodec` | **`17R + 11S`** (`auto`) | **3.17 GiB** *(3.83×)* | **5.79 tok/s** *(5.97×)* | 7.72 GB/s | **99.98%** (`4`) | 4,430 MiB | **1,276 MiB** |
+
+* **Zero-Repack Cold Start + One Extra Resident Layer:** Packing 196 pre-quantized AWQ matrices took **4.9 s** total cold start (2.16 s warm load on `0R`), saving ~111 MiB vs NF4 (`g64`) so `cfg=auto` fits **17 resident layers** on 6 GiB VRAM (**5.79 tok/s**).
+* **Custom Codecs in Minutes:** Implement `WeightCodec` (`pack_layer` + `build_layer_bindings`) and register it via `register_codec()` — `engine.py` contains zero format-specific branches.
+
+```bash
+# Reproduce v0.6.0 multi-codec benchmark & chart
+PYTHONPATH=python python scripts/bench_codecs.py --model Qwen/Qwen2.5-7B-Instruct-AWQ --dtype auto --resident-layers auto
+PYTHONPATH=python python scripts/plot_v060_codecs.py
+```
+
 ## NF4 Quantized Streaming & 14B Overload Survival (`v0.5.0`)
 
 To break past PCIe 3.0's physical bandwidth ceiling on 6 GiB consumer GPUs, `v0.5.0` introduces zero-dependency **4-bit NormalFloat (`nf4`, `group_size=64`)** 2 MiB-aligned arena packing with a Turing-compatible (SM 7.5) **Triton W4A16 GEMV kernel** (auto-falling back to cuBLAS FP16 for prefill), plus `MAP_NORESERVE` virtual mapping for models larger than total Host RAM + Swap.
@@ -176,7 +200,7 @@ PYTHONPATH=python python scripts/plot_v050_quant4.py
 
 | Version | Milestone | Key Deliverables |
 | :---: | :--- | :--- |
-| **`v0.6.0`** | **P0 · `WeightCodec` Plugin Interface** | Decouple format packing/binding/compute (`pack` / `bind` / `compute`), FP32 pre-quantization staging, and zero-repack streaming for pre-quantized formats (AWQ / GGUF). |
+| **`v0.6.0`** ✅ | **P0 · `WeightCodec` Plugin Interface** | Shipped `WeightCodec` / `LayerBinding` registry, FP32 NF4 pre-quantization staging, and zero-repack `AWQCodec` (GGUF deferred as optional plugin). |
 | **`v0.7.0`** | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
 | **`v0.8.0`** | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
 | **`v0.9.0`** | **P2 · MoE Expert Slab Cache & Multi-Arch Dispatch** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier VRAM/Pinned/CPU expert dispatch, and hardware-aware SM 7.5 / 8.x / 9.x+ kernels. |
