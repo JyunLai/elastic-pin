@@ -53,6 +53,36 @@ flowchart LR
 * **Calibrated Adaptive Watermarks:** Automatically detects GPU/Host hardware and sets `reclaim_watermark = clamp(8% * HostRAM, 1024, 2048)` MiB with a `+512 MiB` hysteresis band alongside Linux PSI stall monitoring.
 * **Portable C ABI & PyTorch Engine:** Clean C API (`include/elastic_pin/c_api.h`) with zero-copy ctypes bindings, `scikit-build-core` packaging, and a drop-in HuggingFace LLM streaming engine (`ElasticModelEngine`).
 
+## Generic `nn.Module` Offloading & SDXL 1.0 Validation (`v0.7.0`)
+
+`v0.7.0` generalizes `libelasticpin` from CausalLM inference to **any PyTorch `nn.Module`** via `elastic_pin.offload(model, ...)`. A size-aware recursive partitioner splits oversized stages (such as SDXL UNet `down_blocks`/`up_blocks`) into bounded callable blocks while keeping small layers and tied weights resident, and a trace-driven double-buffered scheduler learns the runtime execution DAG on step 0 to overlap PCIe DMA and `prepin_range_async` lookahead on every subsequent step — with automatic fallback on dynamic branches.
+
+![v0.7.0 Generic nn.Module Offloading on SDXL 1.0](docs/assets/v070_sdxl_offload.png)
+
+| Mode (`SDXL 1.0 FP16`, 1024×1024, 12 steps) | UNet Blocks (`R+S`) | Steady Speed | Denoise / E2E | Denoise VRAM *(Total)* | Trace / Pool Hit | Pinned RAM | Host RSS | Pixel MAE |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `diffusers_seq` *(HF sequential offload)* | — | 23.97 s/it | 288.4s / 291.4s | **525 MiB** *(3,074)* | — | 0 MiB | 8,180 MiB | 0.00 *(ref)* |
+| `pageable` (`elastic_pin.offload`) | `0R + 79S` | 23.72 s/it | 287.2s / 294.7s | 792 MiB *(3,394)* | — | 0 MiB | 7,808 MiB | **0.00** |
+| **`elastic_pin` (`0R`)** | `0R + 79S` | **23.03 s/it** | **277.3s** / 285.5s | **792 MiB** *(3,394)* | **100.0%** / **99.53%** | 4,966 MiB | 7,709 MiB | **0.00** |
+| **`elastic_pin` (`auto`)** | **`56R + 23S`** | **22.99 s/it** | **276.1s** / **282.4s** | 4,395 MiB *(4,395)* | **100.0%** / **99.79%** | **1,322 MiB** | **4,272 MiB** | **0.00** |
+
+* **Zero Unhidden PCIe Latency at 792 MiB VRAM:** On GTX 1660 Ti, streaming the entire 4.78 GiB SDXL UNet (`0R+79S`) runs within **0.04 s/it (0.16%)** of the `56R+23S` compute floor — saving **0.94 s/it** vs `diffusers_seq` with **0.00 pixel MAE**.
+* **47.8% Lower Host RAM in `auto` Mode:** Packing only the 23 overflow blocks into a 1.29 GiB disk-backed arena cuts Host Process RSS from **8,180 MiB** down to **4,272 MiB**.
+
+```python
+import elastic_pin
+
+# Attach elastic slab offloading to any PyTorch nn.Module (e.g., pipe.unet, ViT, custom DAG)
+with elastic_pin.offload(pipe.unet, dtype="fp16", max_block_mb=128.0, resident_blocks="auto") as handle:
+    latents = pipe(..., output_type="latent").images
+```
+
+```bash
+# Reproduce v0.7.0 SDXL 1.0 benchmark & chart
+PYTHONPATH=python python scripts/bench_sdxl.py --mode elastic_pin --resident-blocks auto --steps 12 --csv results/v070_sdxl_bench.csv
+PYTHONPATH=python python scripts/plot_v070_sdxl.py
+```
+
 ## Pluggable `WeightCodec` & Zero-Repack AWQ (`v0.6.0`)
 
 `v0.6.0` decouples weight storage, packing, and compute kernels from the core slab pool via the **`WeightCodec` / `LayerBinding` plugin interface** (`python/elastic_pin/codecs/`). Passing `dtype="auto"` automatically inspects `config.json`, selects the matching codec (such as `AWQCodec` for pre-quantized AutoAWQ GEMM models), and streams native `qweight`/`qzeros`/`scales` straight into 2 MiB-aligned slabs **without installing `autoawq` or repacking weights**.
@@ -201,7 +231,7 @@ PYTHONPATH=python python scripts/plot_v050_quant4.py
 | Version | Milestone | Key Deliverables |
 | :---: | :--- | :--- |
 | **`v0.6.0`** ✅ | **P0 · `WeightCodec` Plugin Interface** | Shipped `WeightCodec` / `LayerBinding` registry, FP32 NF4 pre-quantization staging, and zero-repack `AWQCodec` (GGUF deferred as optional plugin). |
-| **`v0.7.0`** | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
+| **`v0.7.0`** ✅ | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
 | **`v0.8.0`** | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
 | **`v0.9.0`** | **P2 · MoE Expert Slab Cache & Multi-Arch Dispatch** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier VRAM/Pinned/CPU expert dispatch, and hardware-aware SM 7.5 / 8.x / 9.x+ kernels. |
 | **`v1.0.0`** | **P3 · Ecosystem Integration & Serving** | One-line `diffusers` / `accelerate` hooks, cross-platform pressure fallback, and `elastic-pin serve` (OpenAI-compatible `/v1/chat/completions` + `/metrics`). |
