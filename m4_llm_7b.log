@@ -1,0 +1,16 @@
+=== [1/2] Benchmarking Qwen/Qwen2.5-7B-Instruct (32 tokens, 2-tok warmup) -> results/m4_llm_qwen2.5-7b.csv ===
+[elastic-pin] Packing 28 layers (float16) into 2 MiB-aligned arena...
+[elastic-pin] Arena ready: /home/jyun92/.cache/elastic_pin/c67ae9332611ffe6/layers_float16.bin (12.19 GiB)
+[elastic-pin] Ready on NVIDIA GeForce GTX 1660 Ti (SM 7.5) | backend=pageable | dtype=float16 | layers=2 resident + 26 streamed | VRAM=3861/5762 MiB | load=9816.3s
+[M4 LLM] cfg=auto | backend=pageable    | layers= 2R+26S | time= 50.16s | speed= 0.64 tok/s | streamed= 387.8 GB (7.73 GB/s eff) | peak_VRAM=3877 MiB | sha256=d393f297
+[elastic-pin] Ready on NVIDIA GeForce GTX 1660 Ti (SM 7.5) | backend=elastic_pin | dtype=float16 | layers=2 resident + 26 streamed | VRAM=3861/5762 MiB | load=3.5s
+[M4 LLM] cfg=auto | backend=elastic_pin | layers= 2R+26S | time= 33.43s | speed= 0.96 tok/s | streamed= 387.8 GB (11.60 GB/s eff) | peak_VRAM=3877 MiB | sha256=d393f297
+         [pool] hit_rate=99.56% | cache_hits=184722 | demand_pins=814 | bg_prepins=0 | bg_reclaims=640 | dma_leases=185536 | pinned_now=11596 MiB
+[elastic-pin] Ready on NVIDIA GeForce GTX 1660 Ti (SM 7.5) | backend=pageable | dtype=float16 | layers=0 resident + 28 streamed | VRAM=2969/5762 MiB | load=2.9s
+[M4 LLM] cfg=0    | backend=pageable    | layers= 0R+28S | time= 53.47s | speed= 0.60 tok/s | streamed= 417.6 GB (7.81 GB/s eff) | peak_VRAM=2985 MiB | sha256=d393f297
+[elastic-pin] Ready on NVIDIA GeForce GTX 1660 Ti (SM 7.5) | backend=elastic_pin | dtype=float16 | layers=0 resident + 28 streamed | VRAM=2969/5762 MiB | load=4.6s
+[M4 LLM] cfg=0    | backend=elastic_pin | layers= 0R+28S | time=383.12s | speed= 0.08 tok/s | streamed= 417.6 GB (1.09 GB/s eff) | peak_VRAM=2985 MiB | sha256=d393f297
+         [pool] hit_rate=0.28% | cache_hits=569 | demand_pins=199239 | bg_prepins=540 | bg_reclaims=198880 | dma_leases=199808 | pinned_now=11734 MiB
+=== [2/2] Plotting Milestone 4 LLM Offloading results -> results/plots/11_m4_llm_qwen2.5-7b.png ===
+[saved] results/plots/11_m4_llm_qwen2.5-7b.png
+Done! Check results/m4_llm_qwen2.5-7b.csv and results/plots/11_m4_llm_qwen2.5-7b.png

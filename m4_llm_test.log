@@ -1,0 +1,19 @@
+[elastic-pin] Packing 36 layers (float16) into 2 MiB-aligned arena...
+[elastic-pin] Arena ready: /home/jyun92/.cache/elastic_pin/92ca8d1c29e1835a/layers_float16.bin (5.20 GiB)
+[elastic-pin] Ready on NVIDIA GeForce GTX 1660 Ti (SM 7.5) | backend=elastic_pin | dtype=float16 | layers=23 resident + 13 streamed | VRAM=4340/5762 MiB | load=3942.9s
+
+--- Model Output ---
+- PCIe pinned memory allows direct, high-speed data transfer between the CPU and GPU, bypassing the slower system memory.
+- It reduces the overhead associated with copying data between CPU and GPU, leading to faster data transfer and computation.
+- This results in improved overall performance and efficiency for GPU-optimized language model (LLM
+--------------------
+[Metrics] backend=elastic_pin | prompt=49 tok | generated=64 tok | time=13.16 s | speed=4.86 tok/s | peak_VRAM=4353 MiB
+[libelasticpin] cache_hits=61045 | demand_pins=523 | bg_prepins=963 | bg_reclaims=544 | dma_leases=61568 | pinned_now=1924 MiB
+[elastic-pin] Ready on NVIDIA GeForce GTX 1660 Ti (SM 7.5) | backend=pageable | dtype=float16 | layers=23 resident + 13 streamed | VRAM=4340/5762 MiB | load=3.2s
+
+--- Model Output ---
+- PCIe pinned memory allows direct, high-speed data transfer between the CPU and GPU, bypassing the slower system memory.
+- It reduces the overhead associated with copying data between CPU and GPU, leading to faster data transfer and computation.
+- This results in improved overall performance and efficiency for GPU-optimized language model (LLM
+--------------------
+[Metrics] backend=pageable | prompt=49 tok | generated=64 tok | time=18.41 s | speed=3.48 tok/s | peak_VRAM=4353 MiB

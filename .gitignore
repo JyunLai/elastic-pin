@@ -3,3 +3,16 @@ build/
 *.nsys-rep
 *.sqlite
 __pycache__/
+
+# Python packaging & runtime artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+python/elastic_pin/_lib/
+
+# Build artifacts, venv & large binaries
+*.so
+*.bin
+*.safetensors
