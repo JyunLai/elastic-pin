@@ -1,0 +1,5 @@
+model,codec,display_dtype,config,backend,policy,resident_layers,streamed_layers,arena_gib,compression_ratio,load_sec,generated_tokens,elapsed_sec,tokens_per_sec,streamed_gb,eff_h2d_gbps,peak_vram_mb,hit_rate_pct,cache_hits,demand_pins,bg_reclaims,bg_fadvise_slabs,dma_leases,pinned_mb,mem_avail_mb,sha8
+Qwen/Qwen2.5-7B-Instruct,nf4,nf4(g64),0,elastic_pin,cyclic_min,0,28,3.279,3.706,2.83,32,10.584,3.023,110.95,10.48,2462.1,99.7,53600,160,128,32,896,3360.0,10069.4,ea0db91b
+Qwen/Qwen2.5-7B-Instruct,nf4,nf4(g64),auto,elastic_pin,cyclic_min,16,12,3.279,3.706,4.75,32,6.014,5.321,47.55,7.91,4351.6,99.54,22935,105,128,32,384,1440.0,12046.2,ea0db91b
+Qwen/Qwen2.5-7B-Instruct-AWQ,awq,awq(g128),0,elastic_pin,cyclic_min,0,28,3.171,3.833,2.16,32,10.192,3.14,108.5,10.65,2457.6,100.0,51968,0,32,0,896,3248.0,10347.5,aac2aae4
+Qwen/Qwen2.5-7B-Instruct-AWQ,awq,awq(g128),auto,elastic_pin,cyclic_min,17,11,3.171,3.833,6.47,32,5.523,5.794,42.63,7.72,4429.6,99.98,20412,4,64,4,352,1276.0,12309.1,aac2aae4
