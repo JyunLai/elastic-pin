@@ -13,7 +13,8 @@ from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
-from .packer import find_safetensors_weight_map, pack_layers_arena
+from .packer import find_safetensors_weight_map, pack_layers_arena, pack_layers_arena_nf4
+from .quant4 import ElasticNF4Linear
 
 
 
@@ -142,14 +143,20 @@ class ElasticModelEngine:
 
         self.hw: HardwareInfo = detect_hardware(device_id)
 
+        self.is_quant4 = False
+        self.quant_group_size = 64
         if dtype == "auto":
             self.target_dtype = torch.bfloat16 if self.hw.supports_bf16 else torch.float16
         elif dtype in ("fp16", "float16"):
             self.target_dtype = torch.float16
         elif dtype in ("bf16", "bfloat16"):
             self.target_dtype = torch.bfloat16
+        elif dtype in ("nf4", "int4", "4bit"):
+            self.is_quant4 = True
+            self.target_dtype = torch.bfloat16 if self.hw.supports_bf16 else torch.float16
         else:
             raise ValueError(f"Unsupported dtype: {dtype}")
+        self._display_dtype = f"nf4(g{self.quant_group_size})" if self.is_quant4 else str(self.target_dtype).replace("torch.", "")
 
         self.cache_dir = Path(cache_dir or (Path.home() / ".cache" / "elastic_pin"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -178,13 +185,24 @@ class ElasticModelEngine:
         self.num_layers = len(self.layers)
 
         # 3. Pack all decoder layers into 2 MiB-aligned binary arena (cached on disk)
-        self.arena_path, self.manifest = pack_layers_arena(
-            snapshot_dir=self.snapshot_dir,
-            layer_prefix=self.layer_prefix,
-            num_layers=self.num_layers,
-            target_dtype=self.target_dtype,
-            cache_dir=self.cache_dir,
-        )
+        if self.is_quant4:
+            self.arena_path, self.manifest = pack_layers_arena_nf4(
+                snapshot_dir=self.snapshot_dir,
+                layer_prefix=self.layer_prefix,
+                num_layers=self.num_layers,
+                compute_dtype=self.target_dtype,
+                cache_dir=self.cache_dir,
+                group_size=self.quant_group_size,
+                quant_device=f"cuda:{device_id}",
+            )
+        else:
+            self.arena_path, self.manifest = pack_layers_arena(
+                snapshot_dir=self.snapshot_dir,
+                layer_prefix=self.layer_prefix,
+                num_layers=self.num_layers,
+                target_dtype=self.target_dtype,
+                cache_dir=self.cache_dir,
+            )
 
         # 4. Load non-layer resident tensors (embeddings, norm, lm_head) directly to GPU
         weight_map = find_safetensors_weight_map(self.snapshot_dir)
@@ -229,13 +247,98 @@ class ElasticModelEngine:
             range(self.num_resident_layers, self.num_layers)
         )
 
-        # Load resident layers directly into GPU VRAM
-        for lidx in range(self.num_resident_layers):
-            lmeta = self.manifest["layers"][lidx]
+        self._dequant_scratch_holder = [None]
+        self._resident_nf4_bufs: List[torch.Tensor] = []
+
+        # Helper to replace quantized nn.Linear submodules with ElasticNF4Linear & return binding specs
+        def _build_nf4_layer_bindings(layer_mod, lmeta, backing_buf):
+            by_linear = {}
+            dense_by_name = {}
             for tm in lmeta["tensors"]:
-                full_name = f"{self.layer_prefix}.{lidx}.{tm['name']}"
-                parent, attr = _resolve_submodule(self.layers[lidx], tm["name"])
-                _set_tensor_on_module(parent, attr, _load_tensor_to_gpu(full_name))
+                fmt = tm.get("format", "dense")
+                if fmt == "nf4_qweight":
+                    by_linear.setdefault(tm["linear_name"], {})["qweight"] = tm
+                elif fmt == "nf4_scales":
+                    by_linear.setdefault(tm["linear_name"], {})["scales"] = tm
+                else:
+                    dense_by_name[tm["name"]] = tm
+
+            nf4_bindings = []
+            dense_bindings = []
+            consumed_biases = set()
+
+            for lin_name, entry in by_linear.items():
+                qw_tm = entry["qweight"]
+                sc_tm = entry["scales"]
+                out_f, in_f = qw_tm["orig_shape"]
+                bias_name = f"{lin_name}.bias"
+                has_bias = bias_name in dense_by_name
+                if has_bias:
+                    consumed_biases.add(bias_name)
+
+                parent, attr = _resolve_submodule(layer_mod, lin_name)
+                mod = getattr(parent, attr)
+                if not isinstance(mod, ElasticNF4Linear):
+                    mod = ElasticNF4Linear(
+                        in_features=in_f,
+                        out_features=out_f,
+                        has_bias=has_bias,
+                        group_size=int(qw_tm["group_size"]),
+                        scratch_holder=self._dequant_scratch_holder,
+                    )
+                    setattr(parent, attr, mod)
+
+                qw_v = backing_buf[int(qw_tm["offset"]) : int(qw_tm["offset"]) + int(qw_tm["nbytes"])].view(torch.uint8).view(tuple(qw_tm["shape"]))
+                sc_v = backing_buf[int(sc_tm["offset"]) : int(sc_tm["offset"]) + int(sc_tm["nbytes"])].view(torch.float16).view(tuple(sc_tm["shape"]))
+                b_v = None
+                if has_bias:
+                    btm = dense_by_name[bias_name]
+                    bdtype = getattr(torch, btm["dtype"])
+                    b_v = backing_buf[int(btm["offset"]) : int(btm["offset"]) + int(btm["nbytes"])].view(bdtype).view(tuple(btm["shape"]))
+                nf4_bindings.append((mod, qw_v, sc_v, b_v))
+
+            for dname, tm in dense_by_name.items():
+                if dname in consumed_biases:
+                    continue
+                parent, attr = _resolve_submodule(layer_mod, dname)
+                is_buf = attr in parent._buffers
+                tdtype = getattr(torch, tm["dtype"])
+                tshape = tuple(tm["shape"])
+                v = backing_buf[int(tm["offset"]) : int(tm["offset"]) + int(tm["nbytes"])].view(tdtype).view(tshape)
+                obj = v if is_buf else nn.Parameter(v, requires_grad=False)
+                dense_bindings.append((parent, attr, is_buf, obj))
+
+            return nf4_bindings, dense_bindings
+
+        self._build_nf4_layer_bindings = _build_nf4_layer_bindings
+
+        # Load resident layers directly into GPU VRAM
+        if self.is_quant4 and self.num_resident_layers > 0:
+            with open(self.arena_path, "rb") as af:
+                for lidx in range(self.num_resident_layers):
+                    lmeta = self.manifest["layers"][lidx]
+                    nb = int(lmeta["nbytes"])
+                    af.seek(int(lmeta["file_offset"]))
+                    raw = af.read(nb)
+                    gpu_buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8).to(device=self.device, non_blocking=False)
+                    self._resident_nf4_bufs.append(gpu_buf)
+                    nf4_b, dense_b = _build_nf4_layer_bindings(self.layers[lidx], lmeta, gpu_buf)
+                    for mod, qw_v, sc_v, b_v in nf4_b:
+                        mod.qweight = qw_v
+                        mod.scales = sc_v
+                        mod.bias = b_v
+                    for parent, attr, is_buf, obj in dense_b:
+                        if is_buf:
+                            parent._buffers[attr] = obj
+                        else:
+                            parent._parameters[attr] = obj
+        else:
+            for lidx in range(self.num_resident_layers):
+                lmeta = self.manifest["layers"][lidx]
+                for tm in lmeta["tensors"]:
+                    full_name = f"{self.layer_prefix}.{lidx}.{tm['name']}"
+                    parent, attr = _resolve_submodule(self.layers[lidx], tm["name"])
+                    _set_tensor_on_module(parent, attr, _load_tensor_to_gpu(full_name))
         open_shards.clear()
         torch.cuda.synchronize(self.device)
         ram_pre_trim = get_host_ram_telemetry()
@@ -255,6 +358,7 @@ class ElasticModelEngine:
         self._ev_compute_done: List[torch.cuda.Event] = []
         self._slot_used: List[bool] = [False, False]
         self._prebuilt_views: Dict[int, List[List[Tuple[nn.Module, str, bool, object]]]] = {}
+        self._prebuilt_nf4_views: Dict[int, List[List[Tuple]]] = {}
 
         if self.offloaded_layer_ids:
             self._slot_bufs = [
@@ -268,19 +372,31 @@ class ElasticModelEngine:
             for lidx in self.offloaded_layer_ids:
                 lmeta = self.manifest["layers"][lidx]
                 layer_mod = self.layers[lidx]
-                slot_lists = [[], []]
-                for tm in lmeta["tensors"]:
-                    parent, attr = _resolve_submodule(layer_mod, tm["name"])
-                    is_buf = attr in parent._buffers
-                    tdtype = getattr(torch, tm["dtype"])
-                    tshape = tuple(tm["shape"])
-                    off = int(tm["offset"])
-                    nb = int(tm["nbytes"])
+                if self.is_quant4:
+                    nf4_slots = []
+                    dense_slots = []
                     for s in range(2):
-                        v = self._slot_bufs[s][off : off + nb].view(tdtype).view(tshape)
-                        obj = v if is_buf else nn.Parameter(v, requires_grad=False)
-                        slot_lists[s].append((parent, attr, is_buf, obj))
-                self._prebuilt_views[lidx] = slot_lists
+                        nf4_b, dense_b = self._build_nf4_layer_bindings(
+                            layer_mod, lmeta, self._slot_bufs[s]
+                        )
+                        nf4_slots.append(nf4_b)
+                        dense_slots.append(dense_b)
+                    self._prebuilt_nf4_views[lidx] = nf4_slots
+                    self._prebuilt_views[lidx] = dense_slots
+                else:
+                    slot_lists = [[], []]
+                    for tm in lmeta["tensors"]:
+                        parent, attr = _resolve_submodule(layer_mod, tm["name"])
+                        is_buf = attr in parent._buffers
+                        tdtype = getattr(torch, tm["dtype"])
+                        tshape = tuple(tm["shape"])
+                        off = int(tm["offset"])
+                        nb = int(tm["nbytes"])
+                        for s in range(2):
+                            v = self._slot_bufs[s][off : off + nb].view(tdtype).view(tshape)
+                            obj = v if is_buf else nn.Parameter(v, requires_grad=False)
+                            slot_lists[s].append((parent, attr, is_buf, obj))
+                    self._prebuilt_views[lidx] = slot_lists
 
             if self.backend == "elastic_pin":
                 # Keep at least ~3 layers worth of slabs protected as hot floor
@@ -313,7 +429,7 @@ class ElasticModelEngine:
         ram_now = get_host_ram_telemetry()
         print(
             f"[elastic-pin] Ready on {self.hw.gpu_name} (SM {self.hw.compute_major}.{self.hw.compute_minor}) | "
-            f"backend={self.backend} | dtype={str(self.target_dtype).replace('torch.', '')} | "
+            f"backend={self.backend} | dtype={self._display_dtype} | "
             f"layers={self.num_resident_layers} resident + {len(self.offloaded_layer_ids)} streamed | "
             f"VRAM={alloc_mb:.0f}/{self.hw.vram_total_mb:.0f} MiB | "
             f"HostRSS={ram_now['rss_mb']:.0f} MiB (trimmed {self._trim_reclaimed_mb:.0f} MiB) | "
@@ -342,6 +458,11 @@ class ElasticModelEngine:
             self._slot_bufs[slot][:nb].copy_(cpu_slice, non_blocking=False)
 
     def _bind_layer_slot(self, lidx: int, slot: int) -> None:
+        if self.is_quant4:
+            for mod, qw_v, sc_v, b_v in self._prebuilt_nf4_views[lidx][slot]:
+                mod.qweight = qw_v
+                mod.scales = sc_v
+                mod.bias = b_v
         for parent, attr, is_buf, obj in self._prebuilt_views[lidx][slot]:
             if is_buf:
                 parent._buffers[attr] = obj
