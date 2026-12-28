@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.3
+
+- **Live OOM Survival Benchmark (`scripts/bench_oom_survival.py`):** Verified zero-OOM survival and automatic cache recovery under a +5,524 MiB external RAM spike (`11,596 → 6,862 → 11,596 MiB`, yielding 4,734 MiB and bouncing back to 0.95 tok/s).
+- **Controlled Equal-Watermark Ablation (`scripts/bench_ablation_pressure.py`):** Isolated `disabled`, `fadv_willneed`, and `swap_inplace` under identical ~6.8 GiB cache caps, proving 8% watermark calibration is the primary gain and confirming `swap_inplace` lock contention (-5.3%).
+- **Phase 1 Visualization & Docs:** Added `scripts/plot_phase1_v033.py`, `docs/v0.3.3_oom_and_ablation.md`, and updated `README.md` with live OOM survival and ablation figures.
+
 ## v0.3.2
 
 - **Calibrated Adaptive Watermarks:** Updated `make_auto_pool_config` from conservative 18% to `clamp(8% * HostRAM, 1024, 2048) MiB` (`safe_watermark = reclaim + 512 MiB`), reclaiming ~1.59 GiB of usable pinned cache budget on 16 GiB hosts without sacrificing OOM safety.

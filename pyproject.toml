@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elastic-pin"
-version = "0.3.2"
+version = "0.3.3"
 description = "Elastic, PSI-aware 2 MiB THP pinned memory engine for LLM offloading on any NVIDIA GPU"
 readme = "README.md"
 requires-python = ">=3.10"

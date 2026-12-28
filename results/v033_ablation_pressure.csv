@@ -1,0 +1,4 @@
+model,config,policy,pressure_mode,reclaim_wm_mb,safe_wm_mb,generated_tokens,elapsed_sec,tokens_per_sec,eff_h2d_gbps,hit_rate_pct,cache_hits,demand_pins,bg_prepins,bg_swap_prepins,bg_fadvise_slabs,bg_reclaims,psi_wakeups,dma_leases,pinned_now_mb,vm_rss_mb,vm_swap_mb,vm_swap_delta_mb,mem_avail_mb,output_sha8
+Qwen/Qwen2.5-7B-Instruct,0,cyclic_min,disabled,6200.0,6700.0,24,124.33,0.193,2.519,53.81,80639,69217,0,0,0,69216,2163,672,6922.0,8492.8,0.0,0.0,6239.3,5d421596
+Qwen/Qwen2.5-7B-Instruct,0,cyclic_min,fadv_willneed,6200.0,6700.0,24,124.632,0.193,2.513,52.93,79320,70536,0,0,76079,70592,2206,672,6792.0,8361.6,0.0,0.0,6244.2,5d421596
+Qwen/Qwen2.5-7B-Instruct,0,cyclic_min,swap_inplace,6200.0,6700.0,24,130.909,0.183,2.393,56.71,84983,64873,4747,4747,0,69639,2027,672,6894.0,8466.8,0.0,0.0,6256.8,5d421596
