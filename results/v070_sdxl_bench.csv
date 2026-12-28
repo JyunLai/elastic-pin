@@ -1,0 +1,5 @@
+mode,resident_cfg,num_blocks,resident_blocks,offloaded_blocks,max_block_mb,arena_gib,setup_sec,step0_sec,steady_s_per_it,denoise_total_sec,end_to_end_sec,peak_vram_denoise_mb,peak_vram_total_mb,trace_hit_rate_pct,steady_pool_hit_rate_pct,pool_cache_hits,pool_demand_pins,pool_reclaims,pinned_mb,host_rss_mb,mem_avail_mb,img_mean,img_std,img_mae_vs_ref
+diffusers_seq,-,0,0,0,0.0,0.0,0.12,24.791,23.965,288.41,291.35,525.3,3074.2,0.0,0.0,0,0,0,0.0,8180.3,13596.5,99.32,48.85,0.0
+pageable,0,79,0,79,114.6,4.861,2.64,26.239,23.719,287.15,294.66,791.5,3394.1,0.0,0.0,0,0,0,0.0,7808.4,12229.5,99.32,48.85,0.0
+elastic_pin,0,79,0,79,114.6,4.861,2.97,23.921,23.032,277.27,285.49,791.5,3394.1,100.0,99.53,27250,129,1056,4966.0,7708.6,7331.8,99.32,48.85,0.0
+elastic_pin,auto,79,56,23,93.8,1.29,1.41,23.121,22.994,276.06,282.36,4395.2,4395.2,100.0,99.79,7256,15,64,1322.0,4272.5,10856.1,99.32,48.85,0.0

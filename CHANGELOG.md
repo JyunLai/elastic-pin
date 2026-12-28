@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.7.0
+
+- **Generic `nn.Module` Offloading (`python/elastic_pin/offload.py`, `elastic_pin.offload()`):** Extended `libelasticpin` beyond CausalLM models to support arbitrary PyTorch `nn.Module` architectures (e.g., SDXL UNet, ViT, ConvNeXt, custom DAGs) with zero model-code edits.
+  - **Size-Aware Recursive Partitioner (`partition_module`):** Automatically keeps small modules (`< min_block_mb`) and tied/shared weights resident on GPU, recurses through non-callable containers (`ModuleList`/`ModuleDict`), and splits oversized stages (`> max_block_mb`) into bounded callable blocks.
+  - **Trace-Driven Double-Buffered Scheduler (`ElasticOffloadHandle`):** Records the actual block execution order on pass 0, overlaps next-block H2D DMA and `prepin_range_async` lookahead on subsequent passes, and gracefully falls back/resynchronizes on dynamic control-flow branches.
+  - **Ephemeral Disk-Backed Arena + Host RAM Cleanup:** Streams live module parameters into a 2 MiB-aligned `FILE_BACKED_READONLY` arena (auto-removed on `close()` or process exit) and immediately releases CPU tensor storage via `malloc_trim()`.
+- **SDXL 1.0 FP16 1024×1024 Validation (GTX 1660 Ti 6 GiB / 15 GiB RAM, 12 steps):**
+  - Automatically partitioned the 4.78 GiB UNet into **79 disjoint blocks** (median 66.3 MiB, max 114.6 MiB, 41.5 MiB always-resident).
+  - `elastic_pin 0R+79S`: **23.03 s/it** (**792 MiB** denoise VRAM, **100.0%** trace hit, **99.53%** steady pool hit, **0.00 MAE** vs `diffusers` sequential offload), hiding virtually all 4.86 GiB/step PCIe transfer latency behind compute (`+0.04 s/it` vs `auto`).
+  - `elastic_pin auto` (`56R+23S`): **22.99 s/it** (282.4s E2E vs 291.4s for `diffusers_seq`), **100.0%** trace hit, **99.79%** steady pool hit, **0.00 MAE**, and **4,272 MiB** Host RSS (**47.8% lower** than `diffusers_seq`'s 8,180 MiB).
+- **Tests, Benchmarks & Visualization:** Added `tests/test_generic_offload.py` (20/20 tests passing), `scripts/bench_sdxl.py`, `scripts/plot_v070_sdxl.py`, `results/v070_sdxl_bench.csv`, and `docs/assets/v070_sdxl_offload.png`.
+
 ## v0.6.0
 
 - **Pluggable `WeightCodec` Plugin Architecture (`python/elastic_pin/codecs/`):** Extracted format-specific packing, skeleton configuration, submodule replacement, and zero-copy slot binding out of `packer.py` and `engine.py` into `WeightCodec` / `LayerBinding` (`base.py`, `dense.py`, `nf4.py`, `awq.py`) with a decorator-based `register_codec()` registry and automatic `config.json` detection. Preserves exact `v0.5.0` SHA-256 arena cache keys for zero-rebuild upgrades.
