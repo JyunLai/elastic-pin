@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.0
+
+- **Single-Command Packaging (`scikit-build-core`):** Migrated `pyproject.toml` to `scikit-build-core` with integrated CMake build support (`pip install ".[llm,dev]"`).
+- **Python Test Suite (`tests/test_python_api.py`):** Added `pytest` smoke tests covering package structure, hardware detection, runtime policy/mode validation, and telemetry fields (auto-skips GPU tests on CPU-only runners).
+- **GitHub Actions CI (`.github/workflows/ci.yml`):** Added automated Python compile checks and `pytest` CI workflow on push and pull requests.
+- **Architecture Documentation:** Added Mermaid 5-state slab lifecycle and dual-thread control-plane diagrams to `README.md`.
+
 ## v0.3.3
 
 - **Live OOM Survival Benchmark (`scripts/bench_oom_survival.py`):** Verified zero-OOM survival and automatic cache recovery under a +5,524 MiB external RAM spike (`11,596 → 6,862 → 11,596 MiB`, yielding 4,734 MiB and bouncing back to 0.95 tok/s).
