@@ -1,0 +1,60 @@
+{
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "backend": "elastic_pin",
+  "resident_layers": "auto",
+  "policy": "cyclic_min",
+  "host_ram_total_mb": 15905.2,
+  "generated_tokens": 64,
+  "elapsed_sec": 86.01,
+  "overall_tok_per_sec": 0.744,
+  "output_sha8": "0a9723be",
+  "hog_target_mb": 5500,
+  "hog_peak_rss_mb": 5523.7,
+  "hog_started_sec": 14.01,
+  "hog_ended_sec": 44.04,
+  "pinned_baseline_max_mb": 11596.0,
+  "pinned_contention_min_mb": 6862.0,
+  "pinned_yielded_mb": 4734.0,
+  "pinned_recovery_max_mb": 11596.0,
+  "min_mem_avail_mb": 984.1,
+  "static_pin_would_need_mb": 18619.7,
+  "pool_delta": {
+    "cache_hits": 357028,
+    "demand_pins": 14044,
+    "bg_prepins": 2753,
+    "bg_swap_prepins": 0,
+    "bg_fadvise_slabs": 15306,
+    "bg_reclaims": 16128,
+    "dma_leases": 1664,
+    "pinned_mb": 11596.0
+  },
+  "phases": {
+    "baseline": {
+      "samples": 28,
+      "mean_tok_per_sec": 0.76,
+      "min_pinned_mb": 10194.0,
+      "max_pinned_mb": 11596.0,
+      "min_mem_avail_mb": 2611.8,
+      "max_hog_rss_mb": 0.0,
+      "max_llm_vmswap_mb": 533.4
+    },
+    "contention": {
+      "samples": 60,
+      "mean_tok_per_sec": 0.426,
+      "min_pinned_mb": 6862.0,
+      "max_pinned_mb": 11594.0,
+      "min_mem_avail_mb": 984.1,
+      "max_hog_rss_mb": 5523.7,
+      "max_llm_vmswap_mb": 533.1
+    },
+    "recovery": {
+      "samples": 84,
+      "mean_tok_per_sec": 0.951,
+      "min_pinned_mb": 8088.0,
+      "max_pinned_mb": 11596.0,
+      "min_mem_avail_mb": 2286.3,
+      "max_hog_rss_mb": 0.0,
+      "max_llm_vmswap_mb": 532.7
+    }
+  }
+}

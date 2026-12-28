@@ -1,0 +1,5 @@
+model,gpu_name,vram_total_mb,config,backend,resident_layers,streamed_layers,streamed_mb_per_tok,generated_tokens,elapsed_sec,tokens_per_sec,eff_h2d_gbps,peak_vram_mb,output_sha8,cache_hits,demand_pins,bg_prepins,bg_reclaims,dma_leases
+Qwen/Qwen2.5-3B-Instruct,NVIDIA GeForce GTX 1660 Ti,5762,auto,pageable,23,13,1911.2,64,18.308,3.496,7.005,4353.2,de317137,0,0,0,0,0
+Qwen/Qwen2.5-3B-Instruct,NVIDIA GeForce GTX 1660 Ti,5762,auto,elastic_pin,23,13,1911.2,64,11.312,5.658,11.338,4353.2,de317137,61568,0,0,0,61568
+Qwen/Qwen2.5-3B-Instruct,NVIDIA GeForce GTX 1660 Ti,5762,0,pageable,0,36,5292.5,64,46.028,1.390,7.716,902.9,de317137,0,0,0,0,0
+Qwen/Qwen2.5-3B-Instruct,NVIDIA GeForce GTX 1660 Ti,5762,0,elastic_pin,0,36,5292.5,64,28.886,2.216,12.296,902.9,de317137,170496,0,0,0,170496
