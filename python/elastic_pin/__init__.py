@@ -3,11 +3,7 @@ from .dispatch import ArchProfile, KernelLaunchConfig, detect_arch_profile, reso
 
 __version__ = "0.9.0"
 
-from .cuda_graph import CUDAGraphDecodeResult, CUDAGraphDecoder
-
 __all__ = [
-    "CUDAGraphDecoder",
-    "CUDAGraphDecodeResult",
     "__version__",
     "ElasticPinPool",
     "HardwareInfo",
@@ -92,3 +88,11 @@ except ImportError:
     MoEAutoPolicy = None
     calibrate_hardware = None
     hardware_fingerprint = None
+
+try:
+    from .cuda_graph import CUDAGraphDecodeResult, CUDAGraphDecoder
+
+    __all__.extend(["CUDAGraphDecoder", "CUDAGraphDecodeResult"])
+except ImportError:
+    CUDAGraphDecoder = None
+    CUDAGraphDecodeResult = None

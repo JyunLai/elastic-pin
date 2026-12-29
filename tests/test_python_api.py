@@ -95,8 +95,18 @@ def test_native_hardware_detection_and_policy_validation(tmp_path):
 
 def test_lfu_decay_and_nonblocking_fast_path():
     import time
-    import torch
+
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device unavailable")
+
     from elastic_pin import ElasticPinPool
+    from elastic_pin._native import detect_hardware
+
+    try:
+        detect_hardware(0)
+    except Exception as exc:
+        pytest.skip(f"CUDA device or libelasticpin.so unavailable: {exc}")
 
     with ElasticPinPool.create_anonymous(
         num_slabs=8,
