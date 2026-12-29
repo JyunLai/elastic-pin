@@ -29,6 +29,23 @@ from .quant4 import (
     nf4_moe_fused_swiglu,
     quantize_nf4_groupwise,
 )
+from .codecs.awq import (
+    HAS_TRITON as HAS_AWQ_TRITON,
+    ElasticAWQLinear,
+    awq_gemv,
+    awq_linear_dequant,
+    awq_moe_fused_swiglu,
+    dequantize_awq_ref,
+)
+from .moe_arch import (
+    MoEArchSpec,
+    detect_moe_arch,
+    extract_expert_awq_tensors,
+    extract_expert_dense_tensors,
+    get_layer_mlp_module,
+    is_expert_weight_key,
+    remap_non_expert_key,
+)
 
 
 def _is_silu_fn(act_fn: Callable) -> bool:
@@ -89,18 +106,28 @@ class MoEManifest:
     raw_expert_bytes: int
     aligned_expert_bytes: int
     total_file_bytes: int
-    quant: str = "none"  # "none" | "nf4"
+    quant: str = "none"  # "none" | "nf4" | "awq"
     group_size: int = 64
     gate_up_scales_bytes: int = 0
     down_scales_bytes: int = 0
+    gate_up_zeros_bytes: int = 0
+    down_zeros_bytes: int = 0
+    model_type: str = ""
+    moe_layer_indices: Optional[Tuple[int, ...]] = None
 
     def expert_offset(self, layer_idx: int, expert_idx: int) -> int:
         linear_idx = layer_idx * self.num_experts + expert_idx
         return linear_idx * self.aligned_expert_bytes
 
     def to_dict(self) -> dict:
-        return {
-            "format": "elastic_pin_moe_v2" if self.quant != "none" else "elastic_pin_moe_v1",
+        if self.quant == "awq" or self.moe_layer_indices is not None:
+            fmt = "elastic_pin_moe_v3"
+        elif self.quant != "none":
+            fmt = "elastic_pin_moe_v2"
+        else:
+            fmt = "elastic_pin_moe_v1"
+        d = {
+            "format": fmt,
             "num_layers": self.num_layers,
             "num_experts": self.num_experts,
             "hidden_dim": self.hidden_dim,
@@ -110,16 +137,24 @@ class MoEManifest:
             "group_size": self.group_size,
             "slab_align_bytes": self.slab_align_bytes,
             "gate_up_bytes": self.gate_up_bytes,
+            "gate_up_zeros_bytes": self.gate_up_zeros_bytes,
             "gate_up_scales_bytes": self.gate_up_scales_bytes,
             "down_bytes": self.down_bytes,
+            "down_zeros_bytes": self.down_zeros_bytes,
             "down_scales_bytes": self.down_scales_bytes,
             "raw_expert_bytes": self.raw_expert_bytes,
             "aligned_expert_bytes": self.aligned_expert_bytes,
             "total_file_bytes": self.total_file_bytes,
         }
+        if self.model_type:
+            d["model_type"] = self.model_type
+        if self.moe_layer_indices is not None:
+            d["moe_layer_indices"] = list(self.moe_layer_indices)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "MoEManifest":
+        mli = d.get("moe_layer_indices", None)
         return cls(
             num_layers=int(d["num_layers"]),
             num_experts=int(d["num_experts"]),
@@ -136,6 +171,10 @@ class MoEManifest:
             group_size=int(d.get("group_size", 64)),
             gate_up_scales_bytes=int(d.get("gate_up_scales_bytes", 0)),
             down_scales_bytes=int(d.get("down_scales_bytes", 0)),
+            gate_up_zeros_bytes=int(d.get("gate_up_zeros_bytes", 0)),
+            down_zeros_bytes=int(d.get("down_zeros_bytes", 0)),
+            model_type=str(d.get("model_type", "")),
+            moe_layer_indices=tuple(int(x) for x in mli) if mli is not None else None,
         )
 
 
@@ -171,11 +210,15 @@ def _build_manifest(
     quant: str = "none",
     group_size: int = 64,
     slab_align_bytes: int = SLAB_SIZE_BYTES,
+    model_type: str = "",
+    moe_layer_indices: Optional[Sequence[int]] = None,
 ) -> MoEManifest:
     quant_mode = quant.lower()
-    if quant_mode not in ("none", "nf4"):
-        raise ValueError(f"Unsupported MoE quant mode: {quant!r} (expected 'none' or 'nf4')")
+    if quant_mode not in ("none", "nf4", "awq"):
+        raise ValueError(f"Unsupported MoE quant mode: {quant!r} (expected 'none', 'nf4', or 'awq')")
 
+    gate_up_zeros_bytes = 0
+    down_zeros_bytes = 0
     if quant_mode == "nf4":
         if hidden_dim % group_size != 0 or intermediate_dim % group_size != 0:
             raise ValueError(
@@ -186,6 +229,26 @@ def _build_manifest(
         down_bytes = hidden_dim * (intermediate_dim // 2)
         down_scales_bytes = hidden_dim * (intermediate_dim // group_size) * 2
         raw_bytes = gate_up_bytes + gate_up_scales_bytes + down_bytes + down_scales_bytes
+    elif quant_mode == "awq":
+        if hidden_dim % group_size != 0 or intermediate_dim % group_size != 0:
+            raise ValueError(
+                f"hidden_dim={hidden_dim} and intermediate_dim={intermediate_dim} must be divisible by AWQ group_size={group_size}"
+            )
+        if hidden_dim % 8 != 0 or intermediate_dim % 8 != 0:
+            raise ValueError(
+                f"hidden_dim={hidden_dim} and intermediate_dim={intermediate_dim} must be divisible by 8 for AWQ"
+            )
+        # AutoAWQ GEMM: gate_up merged along N=[2*I], K=H; down has K=I, N=H
+        gate_up_bytes = hidden_dim * ((2 * intermediate_dim) // 8) * 4  # int32 qweight
+        gate_up_zeros_bytes = (hidden_dim // group_size) * ((2 * intermediate_dim) // 8) * 4  # int32 qzeros
+        gate_up_scales_bytes = (hidden_dim // group_size) * (2 * intermediate_dim) * 2  # fp16 scales
+        down_bytes = intermediate_dim * (hidden_dim // 8) * 4  # int32 qweight
+        down_zeros_bytes = (intermediate_dim // group_size) * (hidden_dim // 8) * 4  # int32 qzeros
+        down_scales_bytes = (intermediate_dim // group_size) * hidden_dim * 2  # fp16 scales
+        raw_bytes = (
+            gate_up_bytes + gate_up_zeros_bytes + gate_up_scales_bytes
+            + down_bytes + down_zeros_bytes + down_scales_bytes
+        )
     else:
         elem_size = torch.empty((), dtype=dtype).element_size()
         gate_up_bytes = 2 * intermediate_dim * hidden_dim * elem_size
@@ -212,6 +275,10 @@ def _build_manifest(
         group_size=group_size,
         gate_up_scales_bytes=gate_up_scales_bytes,
         down_scales_bytes=down_scales_bytes,
+        gate_up_zeros_bytes=gate_up_zeros_bytes,
+        down_zeros_bytes=down_zeros_bytes,
+        model_type=model_type,
+        moe_layer_indices=tuple(int(x) for x in moe_layer_indices) if moe_layer_indices is not None else None,
     )
 
 
@@ -249,6 +316,33 @@ def _write_expert_blob(
     f.write(gu_bytes)
     f.write(dn_bytes)
     pad = aligned_bytes - (len(gu_bytes) + len(dn_bytes))
+    if pad > 0:
+        f.write(b"\x00" * pad)
+
+
+def _write_awq_expert_blob(
+    f,
+    gu_qw: torch.Tensor,
+    gu_qz: torch.Tensor,
+    gu_sc: torch.Tensor,
+    dn_qw: torch.Tensor,
+    dn_qz: torch.Tensor,
+    dn_sc: torch.Tensor,
+    aligned_bytes: int,
+) -> None:
+    chunks = [
+        gu_qw.detach().to(device="cpu", dtype=torch.int32).contiguous().view(torch.uint8).numpy().tobytes(),
+        gu_qz.detach().to(device="cpu", dtype=torch.int32).contiguous().view(torch.uint8).numpy().tobytes(),
+        gu_sc.detach().to(device="cpu", dtype=torch.float16).contiguous().view(torch.uint8).numpy().tobytes(),
+        dn_qw.detach().to(device="cpu", dtype=torch.int32).contiguous().view(torch.uint8).numpy().tobytes(),
+        dn_qz.detach().to(device="cpu", dtype=torch.int32).contiguous().view(torch.uint8).numpy().tobytes(),
+        dn_sc.detach().to(device="cpu", dtype=torch.float16).contiguous().view(torch.uint8).numpy().tobytes(),
+    ]
+    written = 0
+    for c in chunks:
+        f.write(c)
+        written += len(c)
+    pad = aligned_bytes - written
     if pad > 0:
         f.write(b"\x00" * pad)
 
@@ -410,6 +504,156 @@ def pack_olmoe_from_safetensors(
     return out_file, manifest
 
 
+def pack_moe_from_safetensors(
+    snapshot_dir: str | Path,
+    out_path: str | Path,
+    *,
+    dtype: torch.dtype = torch.float16,
+    quant: str = "auto",
+    group_size: Optional[int] = None,
+    quant_device: Optional[str | torch.device] = None,
+    slab_align_bytes: int = 4096,
+    force_repack: bool = False,
+) -> Tuple[Path, MoEManifest, MoEArchSpec]:
+    """Architecture-agnostic stream-packer for HF MoE checkpoints (OLMoE, Qwen2/3-MoE, Mixtral).
+
+    Supports FP16/BF16, on-the-fly NF4 quantization, and zero-repack AutoAWQ GEMM streaming,
+    with tight 4 KiB default alignment to avoid 2 MiB padding bloat on large MoEs.
+    """
+    from safetensors import safe_open
+
+    snap = Path(snapshot_dir)
+    out_file = Path(out_path)
+    manifest_path = out_file.with_suffix(out_file.suffix + ".json")
+
+    cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
+    idx_path = snap / "model.safetensors.index.json"
+    if idx_path.exists():
+        weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = snap / "model.safetensors"
+        with safe_open(str(single), framework="pt", device="cpu") as sf:
+            weight_map = {k: "model.safetensors" for k in sf.keys()}
+    weight_keys = set(weight_map.keys())
+    spec = detect_moe_arch(cfg, weight_keys=weight_keys)
+
+    q_req = quant.lower()
+    if q_req == "auto":
+        quant_mode = "awq" if spec.is_awq_checkpoint else "none"
+    else:
+        quant_mode = q_req
+
+    if spec.is_awq_checkpoint and quant_mode != "awq":
+        raise ValueError(
+            f"Checkpoint is pre-quantized AutoAWQ; cannot pack with quant={quant!r} (use 'auto' or 'awq')"
+        )
+    if (not spec.is_awq_checkpoint) and quant_mode == "awq":
+        raise ValueError(
+            "quant='awq' requires a pre-quantized AutoAWQ GEMM checkpoint (quantization_config.quant_method == 'awq')"
+        )
+
+    eff_gs = (
+        int(group_size)
+        if group_size is not None
+        else (spec.awq_group_size if quant_mode == "awq" else 64)
+    )
+
+    if not force_repack and out_file.exists() and manifest_path.exists():
+        manifest = MoEManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+        if (
+            manifest.dtype == _dtype_to_str(dtype)
+            and manifest.quant == quant_mode
+            and manifest.group_size == eff_gs
+            and manifest.slab_align_bytes == slab_align_bytes
+            and manifest.num_layers == spec.num_moe_layers
+            and manifest.num_experts == spec.num_experts
+            and out_file.stat().st_size == manifest.total_file_bytes
+        ):
+            return out_file, manifest, spec
+
+    manifest = _build_manifest(
+        num_layers=spec.num_moe_layers,
+        num_experts=spec.num_experts,
+        hidden_dim=spec.hidden_dim,
+        intermediate_dim=spec.moe_intermediate_size,
+        dtype=dtype,
+        quant=quant_mode,
+        group_size=eff_gs,
+        slab_align_bytes=slab_align_bytes,
+        model_type=spec.model_type,
+        moe_layer_indices=spec.moe_layer_indices,
+    )
+    qdev = (
+        torch.device(quant_device)
+        if quant_device is not None
+        else (torch.device("cuda:0") if (quant_mode == "nf4" and torch.cuda.is_available()) else torch.device("cpu"))
+    )
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = out_file.with_suffix(out_file.suffix + ".tmp")
+
+    handles: Dict[str, object] = {}
+    fused_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+    try:
+        def get_tensor(key: str) -> torch.Tensor:
+            shard = weight_map[key]
+            if shard not in handles:
+                handles[shard] = safe_open(str(snap / shard), framework="pt", device="cpu")
+            return handles[shard].get_tensor(key)
+
+        with open(tmp_file, "wb") as f:
+            f.truncate(manifest.total_file_bytes)
+            for moe_lidx, model_lidx in enumerate(spec.moe_layer_indices):
+                for expert_idx in range(spec.num_experts):
+                    f.seek(manifest.expert_offset(moe_lidx, expert_idx))
+                    if quant_mode == "awq":
+                        gu_qw, gu_qz, gu_sc, dn_qw, dn_qz, dn_sc = extract_expert_awq_tensors(
+                            get_tensor, weight_keys, model_lidx, expert_idx
+                        )
+                        _write_awq_expert_blob(
+                            f, gu_qw, gu_qz, gu_sc, dn_qw, dn_qz, dn_sc, manifest.aligned_expert_bytes
+                        )
+                    elif quant_mode == "nf4":
+                        gate_up, down = extract_expert_dense_tensors(
+                            get_tensor,
+                            weight_keys,
+                            model_lidx,
+                            expert_idx,
+                            dtype=torch.float16,
+                            device=qdev,
+                            fused_cache=fused_cache,
+                        )
+                        _write_expert_blob(
+                            f, gate_up, down, manifest.aligned_expert_bytes,
+                            quant="nf4", group_size=eff_gs, quant_device=qdev,
+                        )
+                    else:
+                        gate_up, down = extract_expert_dense_tensors(
+                            get_tensor,
+                            weight_keys,
+                            model_lidx,
+                            expert_idx,
+                            dtype=dtype,
+                            device=torch.device("cpu"),
+                            fused_cache=fused_cache,
+                        )
+                        _write_expert_blob(
+                            f, gate_up, down, manifest.aligned_expert_bytes,
+                            quant="none", group_size=eff_gs, quant_device=torch.device("cpu"),
+                        )
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        fused_cache.clear()
+        handles.clear()
+        if qdev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    os.replace(tmp_file, out_file)
+    manifest_path.write_text(json.dumps(manifest.to_dict(), indent=2), encoding="utf-8")
+    return out_file, manifest, spec
+
+
 @dataclass
 class _VramSlot:
     slot_id: int
@@ -420,6 +664,8 @@ class _VramSlot:
     last_use_event: torch.cuda.Event
     gate_up_scales_view: Optional[torch.Tensor] = None
     down_scales_view: Optional[torch.Tensor] = None
+    gate_up_zeros_view: Optional[torch.Tensor] = None
+    down_zeros_view: Optional[torch.Tensor] = None
     expert_key: Optional[Tuple[int, int]] = None
 
 
@@ -476,6 +722,7 @@ class MoEExpertSlabCache:
         self.quant_mode = manifest.quant.lower()
         self.group_size = int(manifest.group_size)
         self._nf4_scratch_holder: List[Optional[torch.Tensor]] = [None]
+        self._awq_scratch_holder: List[Optional[torch.Tensor]] = [None]
         total_experts = manifest.num_layers * manifest.num_experts
         self.num_vram_slots = min(max(1, int(num_vram_slots)), total_experts)
         if self.num_vram_slots >= total_experts:
@@ -505,10 +752,12 @@ class MoEExpertSlabCache:
         )
         self.h2d_stream = torch.cuda.ExternalStream(self.pool.h2d_stream_ptr, device=self.device)
 
-        # Tier-1: Contiguous pre-allocated VRAM Slot Buffer (zero-copy views for FP16 or NF4)
+        # Tier-1: Contiguous pre-allocated VRAM Slot Buffer (zero-copy views for FP16, NF4, or AWQ)
         gu_nbytes = manifest.gate_up_bytes
+        gu_z_nbytes = manifest.gate_up_zeros_bytes
         gu_s_nbytes = manifest.gate_up_scales_bytes
         dn_nbytes = manifest.down_bytes
+        dn_z_nbytes = manifest.down_zeros_bytes
         dn_s_nbytes = manifest.down_scales_bytes
         raw_nbytes = manifest.raw_expert_bytes
         self._vram_buffer = torch.empty(
@@ -516,12 +765,19 @@ class MoEExpertSlabCache:
         )
         self._vram_f16_view: Optional[torch.Tensor] = (
             self._vram_buffer.view(torch.float16)
-            if (self.quant_mode == "nf4" and raw_nbytes % 2 == 0)
+            if (self.quant_mode in ("nf4", "awq") and raw_nbytes % 2 == 0)
+            else None
+        )
+        self._vram_i32_view: Optional[torch.Tensor] = (
+            self._vram_buffer.view(torch.int32)
+            if (self.quant_mode == "awq" and raw_nbytes % 4 == 0)
             else None
         )
         self._slots: List[_VramSlot] = []
         for sid in range(self.num_vram_slots):
             row = self._vram_buffer[sid]
+            gu_z_view = None
+            dn_z_view = None
             if self.quant_mode == "nf4":
                 p0 = 0
                 p1 = p0 + gu_nbytes
@@ -535,6 +791,32 @@ class MoEExpertSlabCache:
                 dn_view = row[p2:p3].view(manifest.hidden_dim, manifest.intermediate_dim // 2)
                 dn_s_view = row[p3:p4].view(torch.float16).view(
                     manifest.hidden_dim, manifest.intermediate_dim // self.group_size
+                )
+            elif self.quant_mode == "awq":
+                p0 = 0
+                p1 = p0 + gu_nbytes
+                p2 = p1 + gu_z_nbytes
+                p3 = p2 + gu_s_nbytes
+                p4 = p3 + dn_nbytes
+                p5 = p4 + dn_z_nbytes
+                p6 = p5 + dn_s_nbytes
+                gu_view = row[p0:p1].view(torch.int32).view(
+                    manifest.hidden_dim, (2 * manifest.intermediate_dim) // 8
+                )
+                gu_z_view = row[p1:p2].view(torch.int32).view(
+                    manifest.hidden_dim // self.group_size, (2 * manifest.intermediate_dim) // 8
+                )
+                gu_s_view = row[p2:p3].view(torch.float16).view(
+                    manifest.hidden_dim // self.group_size, 2 * manifest.intermediate_dim
+                )
+                dn_view = row[p3:p4].view(torch.int32).view(
+                    manifest.intermediate_dim, manifest.hidden_dim // 8
+                )
+                dn_z_view = row[p4:p5].view(torch.int32).view(
+                    manifest.intermediate_dim // self.group_size, manifest.hidden_dim // 8
+                )
+                dn_s_view = row[p5:p6].view(torch.float16).view(
+                    manifest.intermediate_dim // self.group_size, manifest.hidden_dim
                 )
             else:
                 gu_view = row[:gu_nbytes].view(self.weight_dtype).view(
@@ -553,6 +835,8 @@ class MoEExpertSlabCache:
                     down_view=dn_view,
                     gate_up_scales_view=gu_s_view,
                     down_scales_view=dn_s_view,
+                    gate_up_zeros_view=gu_z_view,
+                    down_zeros_view=dn_z_view,
                     ready_event=torch.cuda.Event(),
                     last_use_event=torch.cuda.Event(),
                 )
@@ -574,6 +858,7 @@ class MoEExpertSlabCache:
         self._is_contiguous_vram = False
         self._layer_vram_views: List[torch.Tensor] = []
         self._layer_vram_f16_views: List[torch.Tensor] = []
+        self._layer_vram_i32_views: List[torch.Tensor] = []
         self._fused_mid_holder: List[Optional[torch.Tensor]] = [None]
         self._fused_out_buf: Optional[torch.Tensor] = None
         self._slot_stage_cap: List[int] = [0, 0]
@@ -695,6 +980,48 @@ class MoEExpertSlabCache:
             tensors = (gu_q, gu_s, dn_q, dn_s)
             self._cpu_views[key] = (tensors, (b0, b1, b2, b3))
             return tensors
+        if self.quant_mode == "awq":
+            gu_nb = self.manifest.gate_up_bytes
+            gu_z_nb = self.manifest.gate_up_zeros_bytes
+            gu_s_nb = self.manifest.gate_up_scales_bytes
+            dn_nb = self.manifest.down_bytes
+            dn_z_nb = self.manifest.down_zeros_bytes
+            dn_s_nb = self.manifest.down_scales_bytes
+            p0 = base
+            p1 = p0 + gu_nb
+            p2 = p1 + gu_z_nb
+            p3 = p2 + gu_s_nb
+            p4 = p3 + dn_nb
+            p5 = p4 + dn_z_nb
+            b0 = (ctypes.c_uint8 * gu_nb).from_address(p0)
+            b1 = (ctypes.c_uint8 * gu_z_nb).from_address(p1)
+            b2 = (ctypes.c_uint8 * gu_s_nb).from_address(p2)
+            b3 = (ctypes.c_uint8 * dn_nb).from_address(p3)
+            b4 = (ctypes.c_uint8 * dn_z_nb).from_address(p4)
+            b5 = (ctypes.c_uint8 * dn_s_nb).from_address(p5)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                gu_qw = torch.frombuffer(b0, dtype=torch.int32, count=gu_nb // 4).view(
+                    self.manifest.hidden_dim, (2 * self.manifest.intermediate_dim) // 8
+                )
+                gu_qz = torch.frombuffer(b1, dtype=torch.int32, count=gu_z_nb // 4).view(
+                    self.manifest.hidden_dim // self.group_size, (2 * self.manifest.intermediate_dim) // 8
+                )
+                gu_sc = torch.frombuffer(b2, dtype=torch.float16, count=gu_s_nb // 2).view(
+                    self.manifest.hidden_dim // self.group_size, 2 * self.manifest.intermediate_dim
+                )
+                dn_qw = torch.frombuffer(b3, dtype=torch.int32, count=dn_nb // 4).view(
+                    self.manifest.intermediate_dim, self.manifest.hidden_dim // 8
+                )
+                dn_qz = torch.frombuffer(b4, dtype=torch.int32, count=dn_z_nb // 4).view(
+                    self.manifest.intermediate_dim // self.group_size, self.manifest.hidden_dim // 8
+                )
+                dn_sc = torch.frombuffer(b5, dtype=torch.float16, count=dn_s_nb // 2).view(
+                    self.manifest.intermediate_dim // self.group_size, self.manifest.hidden_dim
+                )
+            tensors = (gu_qw, gu_qz, gu_sc, dn_qw, dn_qz, dn_sc)
+            self._cpu_views[key] = (tensors, (b0, b1, b2, b3, b4, b5))
+            return tensors
 
         gu_addr = base
         dn_addr = gu_addr + self.manifest.gate_up_bytes
@@ -748,6 +1075,46 @@ class MoEExpertSlabCache:
                 self._nf4_scratch_holder,
             )
 
+        if self.quant_mode == "awq":
+            x_in = x if x.dtype == torch.float16 else x.to(torch.float16)
+            if x_in.shape[0] <= 4 and x_in.is_cuda and HAS_AWQ_TRITON:
+                gate, up = awq_gemv(
+                    x_in,
+                    slot.gate_up_view,
+                    slot.gate_up_zeros_view,
+                    slot.gate_up_scales_view,
+                    None,
+                    group_size=self.group_size,
+                ).chunk(2, dim=-1)
+                hidden = act_fn(gate) * up
+                return awq_gemv(
+                    hidden,
+                    slot.down_view,
+                    slot.down_zeros_view,
+                    slot.down_scales_view,
+                    None,
+                    group_size=self.group_size,
+                )
+            gate, up = awq_linear_dequant(
+                x_in,
+                slot.gate_up_view,
+                slot.gate_up_zeros_view,
+                slot.gate_up_scales_view,
+                None,
+                group_size=self.group_size,
+                scratch_holder=self._awq_scratch_holder,
+            ).chunk(2, dim=-1)
+            hidden = act_fn(gate) * up
+            return awq_linear_dequant(
+                hidden,
+                slot.down_view,
+                slot.down_zeros_view,
+                slot.down_scales_view,
+                None,
+                group_size=self.group_size,
+                scratch_holder=self._awq_scratch_holder,
+            )
+
         w_gu = slot.gate_up_view
         w_dn = slot.down_view
         x_in = x if x.dtype == w_gu.dtype else x.to(w_gu.dtype)
@@ -769,17 +1136,25 @@ class MoEExpertSlabCache:
         try:
             cdtype = self.cpu_compute_dtype
             x_c = x_cpu if x_cpu.dtype == cdtype else x_cpu.to(cdtype)
-            if self.quant_mode == "nf4":
-                gu_q, gu_s, dn_q, dn_s = self._get_cpu_expert_views(layer_idx, expert_idx)
-                gu_c = dequantize_nf4_ref(gu_q, gu_s, self.group_size, cdtype)
-                dn_c = dequantize_nf4_ref(dn_q, dn_s, self.group_size, cdtype)
+            if self.quant_mode == "awq":
+                gu_qw, gu_qz, gu_sc, dn_qw, dn_qz, dn_sc = self._get_cpu_expert_views(layer_idx, expert_idx)
+                gu_w = dequantize_awq_ref(gu_qw, gu_qz, gu_sc, group_size=self.group_size, out_dtype=cdtype)
+                dn_w = dequantize_awq_ref(dn_qw, dn_qz, dn_sc, group_size=self.group_size, out_dtype=cdtype)
+                gate, up = torch.matmul(x_c, gu_w).chunk(2, dim=-1)
+                hidden = act_fn(gate) * up
+                out = torch.matmul(hidden, dn_w)
             else:
-                w_gu, w_dn = self._get_cpu_expert_views(layer_idx, expert_idx)
-                gu_c = w_gu if w_gu.dtype == cdtype else w_gu.to(cdtype)
-                dn_c = w_dn if w_dn.dtype == cdtype else w_dn.to(cdtype)
-            gate, up = F.linear(x_c, gu_c).chunk(2, dim=-1)
-            hidden = act_fn(gate) * up
-            out = F.linear(hidden, dn_c)
+                if self.quant_mode == "nf4":
+                    gu_q, gu_s, dn_q, dn_s = self._get_cpu_expert_views(layer_idx, expert_idx)
+                    gu_c = dequantize_nf4_ref(gu_q, gu_s, self.group_size, cdtype)
+                    dn_c = dequantize_nf4_ref(dn_q, dn_s, self.group_size, cdtype)
+                else:
+                    w_gu, w_dn = self._get_cpu_expert_views(layer_idx, expert_idx)
+                    gu_c = w_gu if w_gu.dtype == cdtype else w_gu.to(cdtype)
+                    dn_c = w_dn if w_dn.dtype == cdtype else w_dn.to(cdtype)
+                gate, up = F.linear(x_c, gu_c).chunk(2, dim=-1)
+                hidden = act_fn(gate) * up
+                out = F.linear(hidden, dn_c)
             return (out, acquired) if return_acquired else out
         finally:
             if acquired:
@@ -824,6 +1199,8 @@ class MoEExpertSlabCache:
                 for l in range(self.manifest.num_layers)
             ]
             self._layer_vram_f16_views = [v.view(torch.float16) for v in self._layer_vram_views]
+            if self.quant_mode == "awq" and raw_nbytes % 4 == 0:
+                self._layer_vram_i32_views = [v.view(torch.int32) for v in self._layer_vram_views]
         return loaded
 
     def warm_tier2_async(self, max_ram_fraction: float = 0.50) -> int:
@@ -1017,7 +1394,51 @@ class MoEExpertSlabCache:
             )
             return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
 
-        can_fuse_3tier = (
+        if (
+            self._is_fully_preloaded
+            and self._is_contiguous_vram
+            and self.quant_mode == "awq"
+            and bool(self._layer_vram_i32_views)
+            and HAS_AWQ_TRITON
+            and hidden_states.is_cuda
+            and _is_silu_fn(act_fn)
+            and (self.group_size % 16 == 0)
+            and (self.manifest.gate_up_bytes % 4 == 0)
+            and (self.manifest.gate_up_zeros_bytes % 4 == 0)
+            and (self.manifest.gate_up_scales_bytes % 4 == 0)
+            and (self.manifest.down_bytes % 4 == 0)
+            and (self.manifest.down_zeros_bytes % 4 == 0)
+        ):
+            top_k = top_k_index.shape[-1]
+            if top_k == 0:
+                return torch.zeros_like(hidden_states)
+            self._stat_total_calls += top_k
+            self._stat_tier1_hits += top_k
+            gu_nb = self.manifest.gate_up_bytes
+            gu_z_nb = self.manifest.gate_up_zeros_bytes
+            gu_s_nb = self.manifest.gate_up_scales_bytes
+            dn_nb = self.manifest.down_bytes
+            dn_z_nb = self.manifest.down_zeros_bytes
+            out = awq_moe_fused_swiglu(
+                hidden_states,
+                top_k_index[0],
+                top_k_weights[0],
+                self._layer_vram_i32_views[layer_idx],
+                self._layer_vram_f16_views[layer_idx],
+                num_experts=self.manifest.num_experts,
+                hidden_dim=self.manifest.hidden_dim,
+                inter_dim=self.manifest.intermediate_dim,
+                group_size=self.group_size,
+                gu_qz_off_i32=gu_nb // 4,
+                gu_sc_off_f16=(gu_nb + gu_z_nb) // 2,
+                dn_qw_off_i32=(gu_nb + gu_z_nb + gu_s_nb) // 4,
+                dn_qz_off_i32=(gu_nb + gu_z_nb + gu_s_nb + dn_nb) // 4,
+                dn_sc_off_f16=(gu_nb + gu_z_nb + gu_s_nb + dn_nb + dn_z_nb) // 2,
+                mid_holder=self._fused_mid_holder,
+            )
+            return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
+
+        can_fuse_nf4_3tier = (
             self._enable_fused_3tier
             and self.quant_mode == "nf4"
             and self._vram_f16_view is not None
@@ -1028,6 +1449,22 @@ class MoEExpertSlabCache:
             and (self.manifest.gate_up_bytes % 2 == 0)
             and ((self.manifest.gate_up_bytes + self.manifest.gate_up_scales_bytes + self.manifest.down_bytes) % 2 == 0)
         )
+        can_fuse_awq_3tier = (
+            self._enable_fused_3tier
+            and self.quant_mode == "awq"
+            and self._vram_i32_view is not None
+            and self._vram_f16_view is not None
+            and HAS_AWQ_TRITON
+            and hidden_states.is_cuda
+            and _is_silu_fn(act_fn)
+            and (self.group_size % 16 == 0)
+            and (self.manifest.gate_up_bytes % 4 == 0)
+            and (self.manifest.gate_up_zeros_bytes % 4 == 0)
+            and (self.manifest.gate_up_scales_bytes % 4 == 0)
+            and (self.manifest.down_bytes % 4 == 0)
+            and (self.manifest.down_zeros_bytes % 4 == 0)
+        )
+        can_fuse_3tier = can_fuse_nf4_3tier or can_fuse_awq_3tier
         final_hidden_states = torch.empty_like(hidden_states) if can_fuse_3tier else torch.zeros_like(hidden_states)
         compute_stream = torch.cuda.current_stream(self.device)
 
@@ -1248,31 +1685,60 @@ class MoEExpertSlabCache:
                     )
                 fused_out = self._fused_out_buf
 
-            fused_common = dict(
-                num_experts=self.manifest.num_experts,
-                num_slots=self.num_vram_slots,
-                hidden_dim=self.manifest.hidden_dim,
-                inter_dim=self.manifest.intermediate_dim,
-                group_size=self.group_size,
-                gu_sc_off_f16=gu_nb // 2,
-                dn_qw_off_b=gu_nb + gu_s_nb,
-                dn_sc_off_f16=(gu_nb + gu_s_nb + dn_nb) // 2,
-                mid_holder=self._fused_mid_holder,
-            )
+            if can_fuse_awq_3tier:
+                gu_z_nb = self.manifest.gate_up_zeros_bytes
+                dn_z_nb = self.manifest.down_zeros_bytes
+                awq_common = dict(
+                    num_experts=self.manifest.num_experts,
+                    num_slots=self.num_vram_slots,
+                    hidden_dim=self.manifest.hidden_dim,
+                    inter_dim=self.manifest.intermediate_dim,
+                    group_size=self.group_size,
+                    gu_qz_off_i32=gu_nb // 4,
+                    gu_sc_off_f16=(gu_nb + gu_z_nb) // 2,
+                    dn_qw_off_i32=(gu_nb + gu_z_nb + gu_s_nb) // 4,
+                    dn_qz_off_i32=(gu_nb + gu_z_nb + gu_s_nb + dn_nb) // 4,
+                    dn_sc_off_f16=(gu_nb + gu_z_nb + gu_s_nb + dn_nb + dn_z_nb) // 2,
+                    mid_holder=self._fused_mid_holder,
+                )
+            else:
+                nf4_common = dict(
+                    num_experts=self.manifest.num_experts,
+                    num_slots=self.num_vram_slots,
+                    hidden_dim=self.manifest.hidden_dim,
+                    inter_dim=self.manifest.intermediate_dim,
+                    group_size=self.group_size,
+                    gu_sc_off_f16=gu_nb // 2,
+                    dn_qw_off_b=gu_nb + gu_s_nb,
+                    dn_sc_off_f16=(gu_nb + gu_s_nb + dn_nb) // 2,
+                    mid_holder=self._fused_mid_holder,
+                )
 
             # Phase 1: launch all Tier-1 hits in 2 kernels (overlaps with Tier-2 H2D DMA & Tier-3 CPU)
             if tier1_hits:
                 s_idx, s_wt = self._stage_slot_pair(0, tier1_hits)
-                nf4_moe_fused_swiglu(
-                    hidden_states,
-                    s_idx,
-                    s_wt,
-                    self._vram_buffer,
-                    self._vram_f16_view,
-                    out=fused_out,
-                    accum=False,
-                    **fused_common,
-                )
+                if can_fuse_awq_3tier:
+                    awq_moe_fused_swiglu(
+                        hidden_states,
+                        s_idx,
+                        s_wt,
+                        self._vram_i32_view,
+                        self._vram_f16_view,
+                        out=fused_out,
+                        accum=False,
+                        **awq_common,
+                    )
+                else:
+                    nf4_moe_fused_swiglu(
+                        hidden_states,
+                        s_idx,
+                        s_wt,
+                        self._vram_buffer,
+                        self._vram_f16_view,
+                        out=fused_out,
+                        accum=False,
+                        **nf4_common,
+                    )
                 for _, _, slot in tier1_hits:
                     slot.last_use_event.record(compute_stream)
                 out_initialized = True
@@ -1282,16 +1748,28 @@ class MoEExpertSlabCache:
                 for _, _, slot in tier2_dma_ready:
                     compute_stream.wait_event(slot.ready_event)
                 s_idx, s_wt = self._stage_slot_pair(1, tier2_dma_ready)
-                nf4_moe_fused_swiglu(
-                    hidden_states,
-                    s_idx,
-                    s_wt,
-                    self._vram_buffer,
-                    self._vram_f16_view,
-                    out=fused_out,
-                    accum=out_initialized,
-                    **fused_common,
-                )
+                if can_fuse_awq_3tier:
+                    awq_moe_fused_swiglu(
+                        hidden_states,
+                        s_idx,
+                        s_wt,
+                        self._vram_i32_view,
+                        self._vram_f16_view,
+                        out=fused_out,
+                        accum=out_initialized,
+                        **awq_common,
+                    )
+                else:
+                    nf4_moe_fused_swiglu(
+                        hidden_states,
+                        s_idx,
+                        s_wt,
+                        self._vram_buffer,
+                        self._vram_f16_view,
+                        out=fused_out,
+                        accum=out_initialized,
+                        **nf4_common,
+                    )
                 for _, _, slot in tier2_dma_ready:
                     slot.last_use_event.record(compute_stream)
                 out_initialized = True
@@ -1604,6 +2082,10 @@ class MoEExpertSlabCache:
             self._slots.clear()
         if hasattr(self, "_layer_vram_f16_views"):
             self._layer_vram_f16_views.clear()
+        if hasattr(self, "_layer_vram_i32_views"):
+            self._layer_vram_i32_views.clear()
+        if hasattr(self, "_vram_i32_view"):
+            self._vram_i32_view = None
         if hasattr(self, "_layer_vram_views"):
             self._layer_vram_views.clear()
         if hasattr(self, "_fused_mid_holder"):
@@ -1862,6 +2344,301 @@ def load_elastic_olmoe(
 
     if getattr(config, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
         model.tie_weights()
+
+    # Sanity check: zero remaining meta parameters
+    meta_left = [n for n, p in model.named_parameters() if p.is_meta]
+    if meta_left:
+        raise RuntimeError(f"Unmaterialized meta parameters remain: {meta_left[:5]}")
+
+    if preload_if_fits and cache.num_cache_slots >= manifest.num_layers * manifest.num_experts:
+        cache.preload_all_vram()
+    elif warm_tier2_if_fits:
+        cache.warm_tier2_async()
+
+    return model, cache
+
+
+def load_elastic_moe(
+    model_id_or_dir: str | Path,
+    *,
+    device: str = "cuda:0",
+    dtype: Optional[torch.dtype] = None,
+    quant: str = "auto",
+    group_size: Optional[int] = None,
+    slab_align_bytes: int = 4096,
+    num_vram_slots: Optional[int] = None,
+    vram_budget_mb: Optional[float] = None,
+    preload_if_fits: bool = True,
+    warm_tier2_if_fits: bool = True,
+    eviction_policy: str = "lfu_decay",
+    reclaim_wm_mb: float = -1.0,
+    safe_wm_mb: float = -1.0,
+    min_pinned_slabs: int = 48,
+    auto_calibrate: bool = True,
+    enable_cpu_fallback: Optional[bool] = None,
+    cpu_fallback_max_tokens: Optional[int] = None,
+    cpu_coexec_cap: Optional[int] = None,
+    dynamic_coexec: Optional[bool] = None,
+    prepin_min_freq: Optional[int] = None,
+    cpu_compute_dtype: Optional[torch.dtype] = None,
+    cpu_workers: int = 1,
+    cache_dir: Optional[str | Path] = None,
+    local_files_only: bool = True,
+    force_repack: bool = False,
+) -> Tuple[nn.Module, MoEExpertSlabCache]:
+    """Architecture-agnostic elastic MoE loader (OLMoE, Qwen2-MoE w/ Shared Experts, Qwen3-MoE, Mixtral).
+
+    - Zero full-RAM model copy: non-expert layers (embeddings, attention, routers, shared experts,
+      and dense MLP layers) stream directly onto GPU (including native ElasticAWQLinear binding for
+      pre-quantized AutoAWQ checkpoints), while routed experts stream via 3-tier MoEExpertSlabCache.
+    - Tight 4 KiB default packing avoids 2 MiB padding bloat on 15B-30B MoE checkpoints.
+    """
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers.activations import ACT2FN
+
+    dev = torch.device(device)
+    dev_id = dev.index if dev.index is not None else 0
+    arch = detect_arch_profile(dev_id)
+    if dtype is None:
+        dtype = arch.torch_preferred_dtype()
+
+    if Path(model_id_or_dir).is_dir():
+        snap_dir = Path(model_id_or_dir)
+    else:
+        try:
+            snap_dir = Path(
+                snapshot_download(
+                    str(model_id_or_dir),
+                    local_files_only=local_files_only,
+                    allow_patterns=["*.json", "*.safetensors", "tokenizer*", "*.model", "*.txt", "*.jinja"],
+                )
+            )
+        except Exception:
+            if local_files_only:
+                from huggingface_hub import hf_hub_download
+                snap_dir = Path(
+                    hf_hub_download(str(model_id_or_dir), "config.json", local_files_only=True)
+                ).parent
+            else:
+                raise
+
+    # 1. Inspect config & stream-pack routed experts into compact .epmoe arena
+    raw_cfg = json.loads((snap_dir / "config.json").read_text(encoding="utf-8"))
+    idx_path = snap_dir / "model.safetensors.index.json"
+    if idx_path.exists():
+        weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        with safe_open(str(snap_dir / "model.safetensors"), framework="pt", device="cpu") as sf:
+            weight_map = {k: "model.safetensors" for k in sf.keys()}
+    spec_preview = detect_moe_arch(raw_cfg, weight_keys=weight_map.keys())
+
+    q_req = quant.lower()
+    eff_quant = ("awq" if spec_preview.is_awq_checkpoint else "none") if q_req == "auto" else q_req
+    eff_gs = (
+        int(group_size)
+        if group_size is not None
+        else (spec_preview.awq_group_size if eff_quant == "awq" else 64)
+    )
+    if eff_quant == "awq":
+        # AutoAWQ Triton kernels compute in FP16
+        dtype = torch.float16
+
+    cdir = Path(cache_dir) if cache_dir is not None else (Path.home() / ".cache" / "elastic_pin" / "moe")
+    mtype_tag = spec_preview.model_type or "moe"
+    q_tag = _dtype_to_str(dtype) if eff_quant == "none" else f"{eff_quant}_g{eff_gs}"
+    key_hash = hashlib.sha256(
+        f"{snap_dir.resolve()}:{mtype_tag}:{_dtype_to_str(dtype)}:{q_tag}:a{slab_align_bytes}".encode()
+    ).hexdigest()[:12]
+    epmoe_path = cdir / f"{mtype_tag}_{q_tag}_{key_hash}.epmoe"
+
+    bin_path, manifest, spec = pack_moe_from_safetensors(
+        snap_dir,
+        epmoe_path,
+        dtype=dtype,
+        quant=eff_quant,
+        group_size=eff_gs,
+        quant_device=dev,
+        slab_align_bytes=slab_align_bytes,
+        force_repack=force_repack,
+    )
+
+    # 2. Construct skeleton on meta device (strip quantization_config so autoawq is never required)
+    config = AutoConfig.from_pretrained(str(snap_dir), local_files_only=True)
+    if hasattr(config, "quantization_config"):
+        try:
+            delattr(config, "quantization_config")
+        except Exception:
+            config.quantization_config = None
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(config, dtype=dtype)
+    model.eval()
+
+    # 3. Partition non-expert keys into native AWQ linear prefixes vs standard tensors
+    non_expert_keys = [k for k in weight_map if not is_expert_weight_key(k, spec)]
+    awq_prefixes: set[str] = set()
+    for k in non_expert_keys:
+        if k.endswith(".qweight"):
+            awq_prefixes.add(k[: -len(".qweight")])
+
+    by_shard: Dict[str, List[str]] = {}
+    for k in non_expert_keys:
+        by_shard.setdefault(weight_map[k], []).append(k)
+
+    awq_tensors: Dict[str, Dict[str, torch.Tensor]] = {}
+    dense_non_expert: Dict[str, torch.Tensor] = {}
+    for shard, keys in by_shard.items():
+        with safe_open(str(snap_dir / shard), framework="pt", device="cpu") as sf:
+            for k in keys:
+                # Check if key belongs to an AWQ quantized non-expert linear module
+                matched_awq = None
+                if "." in k:
+                    cand_pref, leaf = k.rsplit(".", 1)
+                    if cand_pref in awq_prefixes and leaf in ("qweight", "qzeros", "scales", "bias"):
+                        matched_awq = (cand_pref, leaf)
+                if matched_awq is not None:
+                    pref, leaf = matched_awq
+                    t_raw = sf.get_tensor(k)
+                    if leaf in ("qweight", "qzeros"):
+                        t_dev = t_raw.to(device=dev, dtype=torch.int32).contiguous()
+                    else:
+                        t_dev = t_raw.to(device=dev, dtype=torch.float16).contiguous()
+                    awq_tensors.setdefault(pref, {})[leaf] = t_dev
+                else:
+                    t_raw = sf.get_tensor(k)
+                    if t_raw.is_floating_point():
+                        t_dev = t_raw.to(device=dev, dtype=dtype)
+                    else:
+                        t_dev = t_raw.to(device=dev)
+                    dense_non_expert[remap_non_expert_key(k, model)] = t_dev
+
+    # Re-initialize rotary embeddings cleanly on target device
+    if hasattr(model, "model") and hasattr(model.model, "rotary_emb"):
+        rot = model.model.rotary_emb
+        rot_cls = type(rot)
+        try:
+            model.model.rotary_emb = rot_cls(config=config, device=dev)
+        except TypeError:
+            model.model.rotary_emb = rot_cls(config=config).to(dev)
+
+    # Bind non-expert AWQ layers (e.g. Qwen3-30B-A3B-AWQ self_attn projections & shared experts)
+    non_expert_awq_scratch: List[Optional[torch.Tensor]] = [None]
+    for pref, parts_dict in awq_tensors.items():
+        mapped_pref = remap_non_expert_key(pref, model)
+        seg = mapped_pref.split(".")
+        parent = model
+        for p in seg[:-1]:
+            parent = getattr(parent, p)
+        qw = parts_dict["qweight"]
+        qz = parts_dict["qzeros"]
+        sc = parts_dict["scales"]
+        bs = parts_dict.get("bias", None)
+        awq_mod = ElasticAWQLinear(
+            in_features=int(qw.shape[0]),
+            out_features=int(qw.shape[1] * 8),
+            has_bias=(bs is not None),
+            group_size=spec.awq_group_size,
+            scratch_holder=non_expert_awq_scratch,
+        )
+        awq_mod.qweight = qw
+        awq_mod.qzeros = qz
+        awq_mod.scales = sc
+        awq_mod.bias = bs
+        setattr(parent, seg[-1], awq_mod)
+
+    # Assign standard non-expert parameters & buffers directly onto GPU modules
+    for full_key, tensor in dense_non_expert.items():
+        seg = full_key.split(".")
+        parent = model
+        for p in seg[:-1]:
+            parent = getattr(parent, p)
+        leaf = seg[-1]
+        if leaf in parent._buffers:
+            parent.register_buffer(leaf, tensor, persistent=True)
+        else:
+            setattr(parent, leaf, nn.Parameter(tensor, requires_grad=False))
+
+    if getattr(config, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
+        model.tie_weights()
+
+    # 4. Auto-size Tier-1 VRAM slot count from remaining free VRAM after non-experts are resident
+    if num_vram_slots is None:
+        torch.cuda.synchronize(dev)
+        free_bytes, _ = torch.cuda.mem_get_info(dev)
+        if vram_budget_mb is not None:
+            budget_bytes = int(vram_budget_mb * 1024 * 1024)
+        else:
+            budget_bytes = max(0, free_bytes - int(1150 * 1024 * 1024))
+        num_vram_slots = max(16, budget_bytes // manifest.raw_expert_bytes)
+        num_vram_slots = min(num_vram_slots, manifest.num_layers * manifest.num_experts)
+
+    auto_pol: Optional[MoEAutoPolicy] = None
+    if auto_calibrate:
+        calib = calibrate_hardware(dev_id)
+        auto_pol = calib.recommend_moe_policy(
+            expert_raw_bytes=manifest.raw_expert_bytes,
+            top_k=spec.num_experts_per_tok,
+            num_layers=manifest.num_layers,
+            num_experts=manifest.num_experts,
+            num_vram_slots=num_vram_slots,
+            quant=manifest.quant,
+        )
+
+    eff_cpu_fb = enable_cpu_fallback if enable_cpu_fallback is not None else (auto_pol.enable_cpu_fallback if auto_pol else True)
+    eff_max_toks = cpu_fallback_max_tokens if cpu_fallback_max_tokens is not None else (auto_pol.cpu_fallback_max_tokens if auto_pol else 4)
+    eff_coexec = cpu_coexec_cap if cpu_coexec_cap is not None else (auto_pol.cpu_coexec_cap if auto_pol else 0)
+    if dynamic_coexec is not None:
+        eff_dynamic = bool(dynamic_coexec)
+    elif cpu_coexec_cap is not None:
+        eff_dynamic = False
+    else:
+        eff_dynamic = bool(auto_pol.dynamic_coexec) if auto_pol else False
+    eff_prepin_f = prepin_min_freq if prepin_min_freq is not None else (auto_pol.prepin_min_freq if auto_pol else 2)
+    eff_cpu_dtype = cpu_compute_dtype if cpu_compute_dtype is not None else (auto_pol.torch_cpu_dtype() if auto_pol else None)
+    eff_burst = auto_pol.prepin_pace_burst if auto_pol else 6
+    eff_delay = auto_pol.prepin_pace_delay_us if auto_pol else 200
+    eff_dma_ref = auto_pol.est_t_dma_ms if auto_pol else None
+    eff_gpu_ref = auto_pol.est_t_gpu_1tok_ms if auto_pol else None
+    eff_cpu_ref = auto_pol.est_t_cpu_1tok_ms if auto_pol else None
+
+    cache = MoEExpertSlabCache(
+        bin_path,
+        manifest,
+        device=dev,
+        num_vram_slots=num_vram_slots,
+        eviction_policy=eviction_policy,
+        reclaim_wm_mb=reclaim_wm_mb,
+        safe_wm_mb=safe_wm_mb,
+        min_pinned_slabs=min_pinned_slabs,
+        prepin_pace_burst=eff_burst,
+        prepin_pace_delay_us=eff_delay,
+        enable_cpu_fallback=eff_cpu_fb,
+        cpu_fallback_max_tokens=eff_max_toks,
+        cpu_coexec_cap=eff_coexec,
+        dynamic_coexec=eff_dynamic,
+        prepin_min_freq=eff_prepin_f,
+        cpu_compute_dtype=eff_cpu_dtype,
+        cpu_workers=cpu_workers,
+        dma_ref_ms=eff_dma_ref,
+        gpu_ref_ms=eff_gpu_ref,
+        cpu_ref_ms=eff_cpu_ref,
+    )
+    cache.auto_policy = auto_pol
+    cache.arch_spec = spec
+
+    # 5. Swap routed experts on every MoE layer (preserving shared_expert, router gate, and dense layers)
+    default_act_fn = ACT2FN[getattr(config, "hidden_act", "silu")]
+    for moe_lidx, model_lidx in enumerate(spec.moe_layer_indices):
+        layer = model.model.layers[model_lidx]
+        mlp_mod = get_layer_mlp_module(layer, spec)
+        if mlp_mod is None or not hasattr(mlp_mod, spec.experts_attr):
+            raise RuntimeError(
+                f"Layer {model_lidx} expected MoE module with .{spec.experts_attr}, found {type(mlp_mod).__name__}"
+            )
+        orig_experts = getattr(mlp_mod, spec.experts_attr)
+        act_fn = getattr(orig_experts, "act_fn", default_act_fn)
+        setattr(mlp_mod, spec.experts_attr, ElasticMoEExperts(moe_lidx, cache, act_fn))
 
     # Sanity check: zero remaining meta parameters
     meta_left = [n for n, p in model.named_parameters() if p.is_meta]

@@ -146,7 +146,7 @@ def resolve_arch_profile(
         nf4_dequant_num_warps=4,
         nf4_gemv=KernelLaunchConfig(block_m=1, block_n=16, block_k=128, num_warps=4, num_stages=2),
         awq_dequant=KernelLaunchConfig(block_m=1, block_n=128, block_k=32, num_warps=4, num_stages=2),
-        awq_gemv=KernelLaunchConfig(block_m=1, block_n=128, block_k=32, num_warps=4, num_stages=2),
+        awq_gemv=KernelLaunchConfig(block_m=1, block_n=64, block_k=128, num_warps=4, num_stages=2),
         moe_expert_gemv=KernelLaunchConfig(block_m=1, block_n=32, block_k=64, num_warps=4, num_stages=2),
     )
 
