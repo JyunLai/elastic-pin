@@ -113,6 +113,57 @@ int ep_pool_create_file_backed(const char* file_path,
   }
 }
 
+int ep_pool_create_anonymous(size_t num_slabs,
+                             int32_t backing_mode,
+                             int32_t device_id,
+                             double reclaim_wm_mb,
+                             double safe_wm_mb,
+                             size_t min_pinned_slabs,
+                             int32_t enable_bg_daemon,
+                             int32_t pre_pin_all,
+                             size_t prepin_pace_burst,
+                             uint32_t prepin_pace_delay_us,
+                             EpPoolHandle* out_handle,
+                             char* err_buf,
+                             size_t err_buf_len) {
+  if (num_slabs == 0 || !out_handle) {
+    write_err(err_buf, err_buf_len, "num_slabs is 0 or out_handle is null");
+    return 1;
+  }
+  if (backing_mode != 0 && backing_mode != 1) {
+    write_err(err_buf, err_buf_len,
+              "Invalid anonymous backing_mode (expected 0=EPHEMERAL, 1=PERSISTENT)");
+    return 1;
+  }
+  *out_handle = nullptr;
+  try {
+    const auto mode = (backing_mode == 1)
+                          ? elastic_pin::BackingMode::ANONYMOUS_PERSISTENT
+                          : elastic_pin::BackingMode::ANONYMOUS_EPHEMERAL;
+    elastic_pin::PoolConfig cfg = elastic_pin::make_auto_pool_config(
+        num_slabs, mode, device_id);
+    cfg.num_slabs = num_slabs;
+    cfg.backing_mode = mode;
+    cfg.eviction_policy = elastic_pin::EvictionPolicy::CYCLIC_MIN;
+    cfg.pressure_prepin_mode = elastic_pin::PressurePrepinMode::SWAP_INPLACE;
+    if (reclaim_wm_mb >= 0.0) cfg.reclaim_watermark_mb = reclaim_wm_mb;
+    if (safe_wm_mb >= 0.0) cfg.safe_watermark_mb = safe_wm_mb;
+    cfg.min_pinned_slabs = min_pinned_slabs;
+    cfg.pre_pin_all = (pre_pin_all != 0);
+    cfg.enable_bg_daemon = (enable_bg_daemon != 0);
+    cfg.prepin_pace_burst = prepin_pace_burst;
+    cfg.prepin_pace_delay_us = prepin_pace_delay_us;
+
+    auto handle = std::make_unique<EpPoolOpaque>();
+    handle->pool = std::make_unique<elastic_pin::ElasticPinPool>(cfg);
+    *out_handle = handle.release();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err_buf, err_buf_len, e.what());
+    return 2;
+  }
+}
+
 int ep_pool_set_eviction_policy(EpPoolHandle handle,
                                 int32_t policy,
                                 char* err_buf,
@@ -244,6 +295,73 @@ int ep_pool_copy_to_device_async(EpPoolHandle handle,
       if (err != cudaSuccess) {
         write_err(err_buf, err_buf_len,
                   std::string("cudaMemcpyAsync H2D failed: ") + cudaGetErrorString(err));
+        return 3;
+      }
+
+      cur_off += chunk;
+      copied += chunk;
+      remaining -= chunk;
+    }
+
+    lease.release_on_stream(stream);
+    pool->poll_events();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err_buf, err_buf_len, e.what());
+    return 2;
+  }
+}
+
+int ep_pool_copy_from_device_async(EpPoolHandle handle,
+                                   size_t byte_offset,
+                                   size_t num_bytes,
+                                   uintptr_t src_gpu_ptr,
+                                   uintptr_t cuda_stream_val,
+                                   char* err_buf,
+                                   size_t err_buf_len) {
+  if (!handle || src_gpu_ptr == 0) {
+    write_err(err_buf, err_buf_len, "handle or src_gpu_ptr is null");
+    return 1;
+  }
+  if (num_bytes == 0) return 0;
+  try {
+    auto* pool = handle->pool.get();
+    if (pool->backing_mode() == elastic_pin::BackingMode::FILE_BACKED_READONLY) {
+      write_err(err_buf, err_buf_len,
+                "copy_from_device_async is not allowed on FILE_BACKED_READONLY pool");
+      return 1;
+    }
+    if (!validate_range(pool, byte_offset, num_bytes, err_buf, err_buf_len)) {
+      return 1;
+    }
+    cudaStream_t stream = cuda_stream_val
+                              ? reinterpret_cast<cudaStream_t>(cuda_stream_val)
+                              : pool->d2h_stream();
+
+    const size_t slab_sz = elastic_pin::kSlabSizeBytes;
+    const size_t first_slab = byte_offset / slab_sz;
+    const size_t last_slab = (byte_offset + num_bytes - 1) / slab_sz;
+    const size_t slab_count = last_slab - first_slab + 1;
+
+    auto lease = pool->acquire_range(first_slab, slab_count);
+    uint8_t* range_base = static_cast<uint8_t*>(lease.data());
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(src_gpu_ptr);
+
+    size_t remaining = num_bytes;
+    size_t cur_off = byte_offset;
+    size_t copied = 0;
+
+    while (remaining > 0) {
+      const size_t rel_slab = (cur_off / slab_sz) - first_slab;
+      const size_t in_slab_off = cur_off % slab_sz;
+      const size_t chunk = std::min(remaining, slab_sz - in_slab_off);
+      uint8_t* dst = range_base + rel_slab * slab_sz + in_slab_off;
+
+      cudaError_t err = cudaMemcpyAsync(dst, src + copied, chunk,
+                                        cudaMemcpyDeviceToHost, stream);
+      if (err != cudaSuccess) {
+        write_err(err_buf, err_buf_len,
+                  std::string("cudaMemcpyAsync D2H failed: ") + cudaGetErrorString(err));
         return 3;
       }
 

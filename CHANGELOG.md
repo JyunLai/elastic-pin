@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.8.0
+
+- **Elastic KV Cache (`python/elastic_pin/kv_cache.py`, `ElasticKVCache` / `ElasticKVLayer`):** Added a HuggingFace `transformers`-compatible `Cache` backed by `ANONYMOUS_PERSISTENT` 2 MiB-aligned slabs (`MADV_PAGEOUT` lossless reclaim), enabling 16K–32K contexts on 6 GiB VRAM GPUs.
+  - **C API & Python Bindings (`c_api.h`, `c_api.cpp`, `_native.py`):** Exposed `ep_pool_create_anonymous()` (`ANONYMOUS_EPHEMERAL` / `ANONYMOUS_PERSISTENT`) and `ep_pool_copy_from_device_async()` (`copy_from_device_async`, `d2h_stream_ptr`).
+  - **Token-Major Layout & Incremental D2H:** Stores per-layer history as `[max_seq_len, 2, B, H, D]` with `pre_pin_all=False` so untouched capacity consumes zero physical RAM, and appends only newly generated tokens over `d2h_stream` (`kv_d2h_mb == kv_active_mb`, zero redundant re-uploads).
+  - **Double-Buffered H2D Prefetch + Allocator Race Fix:** Overlaps next-layer H2D DMA and `prepin_range_async` lookahead on `h2d_stream` with compute, adding a `compute_stream -> h2d_stream` CUDA event barrier when `raw_slots` allocate or grow to eliminate recycled `CUDACachingAllocator` buffer races.
+  - **Engine Integration (`engine.py`):** Added `kv_cache` (`"gpu" | "elastic_pin" | "cpu_pageable" | ElasticKVCache`), chunked prefill (`prefill_chunk_size`, `logits_to_keep=1`), prefill progress logging, and pre-`close()` `host_ram_active` telemetry.
+- **Long-Context Benchmarks (`Qwen2.5-7B-Instruct-AWQ`, GTX 1660 Ti 6 GiB VRAM, `17R+11S`, Needle-in-a-Haystack):**
+  - **4K (`4,058+31`):** `elastic_pin` **4,585.9 MiB** (`-189.5 MiB` vs GPU `4,775.4`), KV GPU workspace **28.0 MiB** (`8.0x` reduction), **4.79 tok/s** (`1.32x` vs `cpu_pageable` `3.62 tok/s`), `100.0%` prefetch hit, `needle=PASS`.
+  - **8K (`8,162+31`):** `elastic_pin` **4,645.7 MiB** (`-394.5 MiB` vs GPU `5,040.2`), KV GPU workspace **52.0 MiB** (`8.6x`), **3.59 tok/s** (`89.1%` of GPU `4.03 tok/s`), `100.0%` prefetch hit, `needle=PASS`.
+  - **16K (`16,370+31`):** GPU `DynamicCache` **OOM** (`5,457.1 MiB`); `elastic_pin` **4,846.6 MiB** (`193.6 MiB` below 8K GPU baseline), KV GPU workspace **103.2 MiB** (`8.7x`), **2.42 tok/s** (**`1.50x`** vs `cpu_pageable` `1.61 tok/s`), `needle=PASS`.
+  - **32K (`32,729+31`):** GPU `DynamicCache` **OOM** (`5,457.3 MiB`); `elastic_pin` **5,186.6 MiB** (`575.4 MiB` headroom remaining), KV GPU workspace **196.0 MiB** (`9.1x` vs `1,791.5 MiB` active KV), **1.30 tok/s**, `35.0 tok/s` prefill, `100.0%` prefetch hit, `needle=PASS`.
+  - **Live 8K `MADV_PAGEOUT` Reclaim (`--force-pageout`):** Reclaimed **224/224 slabs** (`448 MiB`), dropping live process RSS from **3,118 MiB → 2,670 MiB** (`-448 MiB`), then losslessly faulted back on decode (`448 demand_pins`, post-decode RSS **3,288 MiB**) with `needle=PASS`.
+  - **Note on CSV RSS column:** `host_rss_mb` in `results/v080_kv_bench.csv` reflects post-`close()` RSS (`2,840.2–2,846.2 MiB`, verifying zero host RAM leak across 4K–32K); `host_rss_active_mb` was added afterward to record active pre-`close()` RSS.
+- **Tests, Benchmarks & Visualization:** Added `tests/test_kv_cache.py` (C++ `11/11`, Python `30/30` passing including `MADV_PAGEOUT` integrity, allocator race regression, `reorder_cache` `B=2`, `reset()`, and chunked prefill with resident layers), `scripts/bench_kv_cache.py`, `scripts/run_v080_bench.sh`, `scripts/plot_v080_kv.py`, `results/v080_kv_bench.csv`, and `docs/assets/v080_elastic_kv_cache.png`.
+
 ## v0.7.0
 
 - **Generic `nn.Module` Offloading (`python/elastic_pin/offload.py`, `elastic_pin.offload()`):** Extended `libelasticpin` beyond CausalLM models to support arbitrary PyTorch `nn.Module` architectures (e.g., SDXL UNet, ViT, ConvNeXt, custom DAGs) with zero model-code edits.
