@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "elastic-pin"
-version = "0.7.0"
+version = "0.8.0"
 description = "Elastic, PSI-Aware CUDA Pinned Memory Slab Pool for Consumer-GPU LLM Offloading"
 readme = "README.md"
 requires-python = ">=3.9"

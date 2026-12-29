@@ -57,6 +57,21 @@ int ep_pool_create_file_backed(const char* file_path,
                                char* err_buf,
                                size_t err_buf_len);
 
+// Backing modes for anonymous pools: 0 = ANONYMOUS_EPHEMERAL, 1 = ANONYMOUS_PERSISTENT (MADV_PAGEOUT)
+int ep_pool_create_anonymous(size_t num_slabs,
+                             int32_t backing_mode,
+                             int32_t device_id,
+                             double reclaim_wm_mb,
+                             double safe_wm_mb,
+                             size_t min_pinned_slabs,
+                             int32_t enable_bg_daemon,
+                             int32_t pre_pin_all,
+                             size_t prepin_pace_burst,
+                             uint32_t prepin_pace_delay_us,
+                             EpPoolHandle* out_handle,
+                             char* err_buf,
+                             size_t err_buf_len);
+
 int ep_pool_set_eviction_policy(EpPoolHandle handle,
                                 int32_t policy,
                                 char* err_buf,
@@ -90,6 +105,14 @@ int ep_pool_copy_to_device_async(EpPoolHandle handle,
                                  uintptr_t cuda_stream,
                                  char* err_buf,
                                  size_t err_buf_len);
+
+int ep_pool_copy_from_device_async(EpPoolHandle handle,
+                                   size_t byte_offset,
+                                   size_t num_bytes,
+                                   uintptr_t src_gpu_ptr,
+                                   uintptr_t cuda_stream,
+                                   char* err_buf,
+                                   size_t err_buf_len);
 
 size_t ep_pool_poll_events(EpPoolHandle handle);
 size_t ep_pool_reclaim_now(EpPoolHandle handle, size_t max_slabs);

@@ -1,6 +1,6 @@
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
@@ -19,9 +19,18 @@ except ImportError:
     load_elastic_model = None
 
 try:
-    from .offload import ElasticOffloadHandle, offload
+    from .kv_cache import ElasticKVCache, ElasticKVLayer
 
-    __all__.extend(["ElasticOffloadHandle", "offload"])
+    __all__.extend(["ElasticKVCache", "ElasticKVLayer"])
+except ImportError:
+    ElasticKVCache = None
+    ElasticKVLayer = None
+
+try:
+    from .offload import ElasticOffloadHandle, offload, partition_module
+
+    __all__.extend(["ElasticOffloadHandle", "offload", "partition_module"])
 except ImportError:
     ElasticOffloadHandle = None
     offload = None
+    partition_module = None

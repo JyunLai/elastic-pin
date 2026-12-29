@@ -53,6 +53,53 @@ flowchart LR
 * **Calibrated Adaptive Watermarks:** Automatically detects GPU/Host hardware and sets `reclaim_watermark = clamp(8% * HostRAM, 1024, 2048)` MiB with a `+512 MiB` hysteresis band alongside Linux PSI stall monitoring.
 * **Portable C ABI & PyTorch Engine:** Clean C API (`include/elastic_pin/c_api.h`) with zero-copy ctypes bindings, `scikit-build-core` packaging, and a drop-in HuggingFace LLM streaming engine (`ElasticModelEngine`).
 
+## Elastic KV Cache for 16K–32K Contexts (`v0.8.0`)
+
+`v0.8.0` introduces `ElasticKVCache` — a HuggingFace `transformers`-compatible KV cache backed by `ANONYMOUS_PERSISTENT` 2 MiB-aligned host slabs (`MADV_PAGEOUT` lossless reclaim). Using a token-major `[max_seq_len, 2, B, H, D]` layout, it appends only newly generated tokens over `d2h_stream` (`kv_d2h_mb == kv_active_mb`), overlaps next-layer H2D DMA into double-buffered GPU slots (`100%` prefetch hit rate), and bounds GPU KV workspace to **~196 MiB at 32K context** (`9.1x` smaller than native `DynamicCache`'s `1,791.5 MiB`).
+
+![v0.8.0 ElasticKVCache Benchmark](docs/assets/v080_elastic_kv_cache.png)
+
+| Context | Mode | Status / Needle | Peak VRAM | KV GPU Workspace | Prefill | Decode |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| **4K** (`4,058+31`) | `gpu` (`DynamicCache`) | OK / PASS | 4,775.4 MiB | 223.6 MiB | 42.9 tok/s | 5.32 tok/s |
+| **4K** (`4,058+31`) | `cpu_pageable` | OK / PASS | 4,585.9 MiB | 28.0 MiB | 42.9 tok/s | 3.62 tok/s |
+| **4K** (`4,058+31`) | **`elastic_pin`** | OK / **PASS** | **4,585.9 MiB** | **28.0 MiB** (8.0x) | 42.9 tok/s | **4.79 tok/s** (1.32x) |
+| **8K** (`8,162+31`) | `gpu` (`DynamicCache`) | OK / PASS | 5,040.2 MiB | 448.1 MiB | 42.0 tok/s | 4.03 tok/s |
+| **8K** (`8,162+31`) | **`elastic_pin`** | OK / **PASS** | **4,645.7 MiB** | **52.0 MiB** (8.6x) | 41.9 tok/s | **3.59 tok/s** |
+| **16K** (`16,370+31`) | `gpu` (`DynamicCache`) | **OOM** | 5,457.1 MiB | — | — | — |
+| **16K** (`16,370+31`) | `cpu_pageable` | OK / PASS | 4,846.6 MiB | 103.2 MiB | 39.4 tok/s | 1.61 tok/s |
+| **16K** (`16,370+31`) | **`elastic_pin`** | OK / **PASS** | **4,846.6 MiB** | **103.2 MiB** (8.7x) | 39.5 tok/s | **2.42 tok/s** (1.50x) |
+| **32K** (`32,729+31`) | `gpu` (`DynamicCache`) | **OOM** | 5,457.3 MiB | — | — | — |
+| **32K** (`32,729+31`) | **`elastic_pin`** | OK / **PASS** | **5,186.6 MiB** | **196.0 MiB** (9.1x) | 35.0 tok/s | **1.30 tok/s** |
+
+* **Live 8K `MADV_PAGEOUT` Reclaim:** Forcing `reclaim_now()` after prefill evicted **224/224 slabs** (`448 MiB`), lowering live RSS from **3,118 → 2,670 MiB** (`-448 MiB`); subsequent decode faulted the KV history back losslessly (`448 demand_pins`, post-decode RSS **3,288 MiB**) with `needle=PASS`.
+* **Leak Check:** `host_rss_mb` in `results/v080_kv_bench.csv` is measured post-`close()` (`2,840.2–2,846.2 MiB` across 4K–32K, `+6.0 MiB` delta). Subsequent runs also log pre-`close()` `host_rss_active_mb`.
+
+```python
+from elastic_pin import ElasticKVCache, load_elastic_model
+
+# Via ElasticModelEngine (chunked prefill avoids lm_head activation spikes)
+engine = load_elastic_model("Qwen/Qwen2.5-7B-Instruct-AWQ", dtype="awq")
+res = engine.generate(
+    prompt,
+    max_new_tokens=64,
+    kv_cache="elastic_pin",
+    kv_max_seq_len=32768,
+    prefill_chunk_size=1024,
+)
+
+# Or standalone with any HuggingFace causal LM
+with ElasticKVCache(config=model.config, max_seq_len=32768) as kv:
+    out = model.generate(**inputs, max_new_tokens=64, use_cache=True, cache=kv)
+```
+
+```bash
+# Reproduce v0.8.0 4K-32K benchmark, live MADV_PAGEOUT check, and chart
+bash scripts/run_v080_bench.sh 1024
+PYTHONPATH=python python scripts/bench_kv_cache.py --kv-mode elastic_pin --context-len 8192 --force-pageout
+python scripts/plot_v080_kv.py
+```
+
 ## Generic `nn.Module` Offloading & SDXL 1.0 Validation (`v0.7.0`)
 
 `v0.7.0` generalizes `libelasticpin` from CausalLM inference to **any PyTorch `nn.Module`** via `elastic_pin.offload(model, ...)`. A size-aware recursive partitioner splits oversized stages (such as SDXL UNet `down_blocks`/`up_blocks`) into bounded callable blocks while keeping small layers and tied weights resident, and a trace-driven double-buffered scheduler learns the runtime execution DAG on step 0 to overlap PCIe DMA and `prepin_range_async` lookahead on every subsequent step — with automatic fallback on dynamic branches.
@@ -232,7 +279,7 @@ PYTHONPATH=python python scripts/plot_v050_quant4.py
 | :---: | :--- | :--- |
 | **`v0.6.0`** ✅ | **P0 · `WeightCodec` Plugin Interface** | Shipped `WeightCodec` / `LayerBinding` registry, FP32 NF4 pre-quantization staging, and zero-repack `AWQCodec` (GGUF deferred as optional plugin). |
 | **`v0.7.0`** ✅ | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
-| **`v0.8.0`** | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
+| **`v0.8.0`** ✅ | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
 | **`v0.9.0`** | **P2 · MoE Expert Slab Cache & Multi-Arch Dispatch** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier VRAM/Pinned/CPU expert dispatch, and hardware-aware SM 7.5 / 8.x / 9.x+ kernels. |
 | **`v1.0.0`** | **P3 · Ecosystem Integration & Serving** | One-line `diffusers` / `accelerate` hooks, cross-platform pressure fallback, and `elastic-pin serve` (OpenAI-compatible `/v1/chat/completions` + `/metrics`). |
 

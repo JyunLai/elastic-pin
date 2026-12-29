@@ -111,6 +111,13 @@ def _get_lib() -> ctypes.CDLL:
     ]
     lib.ep_pool_create_file_backed.restype = ctypes.c_int
 
+    lib.ep_pool_create_anonymous.argtypes = [
+        ctypes.c_size_t, ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+        ctypes.c_size_t, ctypes.c_int32, ctypes.c_int32, ctypes.c_size_t, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.ep_pool_create_anonymous.restype = ctypes.c_int
+
     lib.ep_pool_set_eviction_policy.argtypes = [
         ctypes.c_void_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t
     ]
@@ -152,6 +159,12 @@ def _get_lib() -> ctypes.CDLL:
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t,
     ]
     lib.ep_pool_copy_to_device_async.restype = ctypes.c_int
+
+    lib.ep_pool_copy_from_device_async.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.ep_pool_copy_from_device_async.restype = ctypes.c_int
 
     lib.ep_pool_poll_events.argtypes = [ctypes.c_void_p]
     lib.ep_pool_poll_events.restype = ctypes.c_size_t
@@ -228,6 +241,46 @@ class ElasticPinPool:
         self._err = ctypes.create_string_buffer(512)
         self.set_eviction_policy(eviction_policy)
 
+    @classmethod
+    def create_anonymous(
+        cls,
+        num_slabs: int,
+        persistent: bool = True,
+        device_id: int = 0,
+        reclaim_wm_mb: float = -1.0,
+        safe_wm_mb: float = -1.0,
+        min_pinned_slabs: int = 16,
+        enable_bg_daemon: bool = True,
+        pre_pin_all: bool = False,
+        prepin_pace_burst: int = 2,
+        prepin_pace_delay_us: int = 1000,
+        eviction_policy: str = "cyclic_min",
+    ) -> "ElasticPinPool":
+        obj = cls.__new__(cls)
+        obj._lib = _get_lib()
+        obj._handle = ctypes.c_void_p(0)
+        err = ctypes.create_string_buffer(512)
+        rc = obj._lib.ep_pool_create_anonymous(
+            int(num_slabs),
+            1 if persistent else 0,
+            int(device_id),
+            float(reclaim_wm_mb),
+            float(safe_wm_mb),
+            int(min_pinned_slabs),
+            1 if enable_bg_daemon else 0,
+            1 if pre_pin_all else 0,
+            int(prepin_pace_burst),
+            int(prepin_pace_delay_us),
+            ctypes.byref(obj._handle),
+            err,
+            len(err),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ep_pool_create_anonymous failed: {err.value.decode()}")
+        obj._err = ctypes.create_string_buffer(512)
+        obj.set_eviction_policy(eviction_policy)
+        return obj
+
     def set_eviction_policy(self, policy: str) -> None:
         mapping = {"lru": 0, "mru": 1, "cyclic_min": 2}
         if policy not in mapping:
@@ -268,6 +321,10 @@ class ElasticPinPool:
     def h2d_stream_ptr(self) -> int:
         return int(self._lib.ep_pool_h2d_stream(self._handle))
 
+    @property
+    def d2h_stream_ptr(self) -> int:
+        return int(self._lib.ep_pool_d2h_stream(self._handle))
+
     def prepin_range_async(self, byte_offset: int, num_bytes: int) -> None:
         rc = self._lib.ep_pool_prepin_range_async(
             self._handle, int(byte_offset), int(num_bytes), self._err, len(self._err)
@@ -293,6 +350,25 @@ class ElasticPinPool:
         )
         if rc != 0:
             raise RuntimeError(f"copy_to_device_async failed: {self._err.value.decode()}")
+
+    def copy_from_device_async(
+        self,
+        byte_offset: int,
+        num_bytes: int,
+        src_gpu_ptr: int,
+        cuda_stream_ptr: int = 0,
+    ) -> None:
+        rc = self._lib.ep_pool_copy_from_device_async(
+            self._handle,
+            int(byte_offset),
+            int(num_bytes),
+            int(src_gpu_ptr),
+            int(cuda_stream_ptr),
+            self._err,
+            len(self._err),
+        )
+        if rc != 0:
+            raise RuntimeError(f"copy_from_device_async failed: {self._err.value.decode()}")
 
     def poll_events(self) -> int:
         return int(self._lib.ep_pool_poll_events(self._handle))

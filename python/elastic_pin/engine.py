@@ -10,7 +10,8 @@ import torch
 import torch.nn as nn
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, DynamicCache
+from .kv_cache import ElasticKVCache
 
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 from .codecs import LayerBinding, WeightCodec, resolve_codec, resolve_submodule
@@ -134,6 +135,7 @@ class ElasticModelEngine:
         self.device = torch.device(f"cuda:{device_id}")
         self.backend = backend
         self.eviction_policy = eviction_policy
+        self.enable_bg_daemon = enable_bg_daemon
         torch.cuda.set_device(self.device_id)
 
         self.hw: HardwareInfo = detect_hardware(device_id)
@@ -417,6 +419,13 @@ class ElasticModelEngine:
         prompt: str,
         max_new_tokens: int = 64,
         chat_template: bool = True,
+        kv_cache: object = "gpu",
+        kv_max_seq_len: Optional[int] = None,
+        kv_resident_layers: int = 0,
+        kv_gpu_chunk_tokens: int = 2048,
+        kv_reclaim_wm_mb: float = -1.0,
+        kv_safe_wm_mb: float = -1.0,
+        prefill_chunk_size: int = 1024,
     ) -> Dict:
         if chat_template and hasattr(self.tokenizer, "apply_chat_template") and self.tokenizer.chat_template:
             messages = [{"role": "user", "content": prompt}]
@@ -427,22 +436,87 @@ class ElasticModelEngine:
             text = prompt
 
         inputs = self.tokenizer(text, return_tensors="pt").to(self.device)
-        prompt_tokens = int(inputs["input_ids"].shape[1])
+        input_ids = inputs["input_ids"]
+        prompt_tokens = int(input_ids.shape[1])
+
+        owns_kv = False
+        cache_obj = None
+        if isinstance(kv_cache, ElasticKVCache):
+            cache_obj = kv_cache
+        elif kv_cache in ("elastic_pin", "cpu_pageable"):
+            req_max = kv_max_seq_len or max(4096, ((prompt_tokens + max_new_tokens + 1023) // 1024) * 1024)
+            cache_obj = ElasticKVCache(
+                config=self.model.config,
+                max_seq_len=req_max,
+                resident_layers=kv_resident_layers,
+                backend=kv_cache,
+                gpu_chunk_tokens=kv_gpu_chunk_tokens,
+                reclaim_wm_mb=kv_reclaim_wm_mb,
+                safe_wm_mb=kv_safe_wm_mb,
+                enable_bg_daemon=self.enable_bg_daemon,
+            )
+            owns_kv = True
+        elif kv_cache == "gpu":
+            cache_obj = DynamicCache(config=self.model.config)
+        else:
+            raise ValueError(
+                f"Unsupported kv_cache={kv_cache!r}; expected 'gpu', 'elastic_pin', 'cpu_pageable', or ElasticKVCache"
+            )
 
         st_before = self.pool.stats() if self.pool else None
         torch.cuda.synchronize(self.device)
         t0 = time.perf_counter()
 
-        out_ids = self.model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            use_cache=True,
-            pad_token_id=self.tokenizer.pad_token_id,
-        )
+        kv_stats_snap = None
+        host_ram_active = None
+        try:
+            # Chunked prefill [0 : prompt_tokens - 1] bounds activation & lm_head VRAM on 16K-32K prompts
+            if prefill_chunk_size > 0 and prompt_tokens > prefill_chunk_size:
+                prefill_end = prompt_tokens - 1
+                n_chunks = (prefill_end + prefill_chunk_size - 1) // prefill_chunk_size
+                for chunk_idx, start in enumerate(range(0, prefill_end, prefill_chunk_size), 1):
+                    end = min(start + prefill_chunk_size, prefill_end)
+                    chunk_ids = input_ids[:, start:end]
+                    cache_pos = torch.arange(start, end, device=self.device)
+                    _ = self.model(
+                        input_ids=chunk_ids,
+                        cache_position=cache_pos,
+                        cache=cache_obj,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    if n_chunks >= 4 and (chunk_idx == 1 or chunk_idx % 4 == 0 or chunk_idx == n_chunks):
+                        peak_mb = torch.cuda.max_memory_allocated(self.device) / (1024.0 ** 2)
+                        print(
+                            f"    [prefill] chunk {chunk_idx:2d}/{n_chunks} ({end:5d}/{prefill_end} tok) | "
+                            f"elapsed={time.perf_counter() - t0:6.1f}s | peak_vram={peak_mb:6.1f} MiB",
+                            flush=True,
+                        )
+            torch.cuda.synchronize(self.device)
+            t_prefill_end = time.perf_counter()
 
-        torch.cuda.synchronize(self.device)
-        elapsed = time.perf_counter() - t0
+            out_ids = self.model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                use_cache=True,
+                cache=cache_obj,
+                pad_token_id=self.tokenizer.pad_token_id,
+            )
+
+            torch.cuda.synchronize(self.device)
+            t_end = time.perf_counter()
+            if isinstance(cache_obj, ElasticKVCache):
+                cache_obj.synchronize()
+                kv_stats_snap = cache_obj.stats()
+            host_ram_active = get_host_ram_telemetry()
+        finally:
+            if owns_kv and isinstance(cache_obj, ElasticKVCache):
+                cache_obj.close()
+
+        elapsed = t_end - t0
+        prefill_sec = t_prefill_end - t0
+        decode_sec = max(t_end - t_prefill_end, 1e-6)
         if self.pool:
             self.pool.poll_events()
         st_after = self.pool.stats() if self.pool else None
@@ -456,10 +530,17 @@ class ElasticModelEngine:
             "prompt_tokens": prompt_tokens,
             "generated_tokens": gen_tokens,
             "elapsed_sec": elapsed,
+            "prefill_sec": prefill_sec,
+            "decode_sec": decode_sec,
             "tokens_per_sec": gen_tokens / max(elapsed, 1e-6),
+            "decode_tokens_per_sec": gen_tokens / decode_sec,
             "peak_vram_mb": torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0),
         }
+        if kv_stats_snap is not None:
+            result["kv_cache_stats"] = kv_stats_snap
         result["host_ram"] = get_host_ram_telemetry()
+        if host_ram_active is not None:
+            result["host_ram_active"] = host_ram_active
         if st_before and st_after:
             result["pool_delta"] = {
                 "cache_hits": st_after.cache_hits - st_before.cache_hits,
