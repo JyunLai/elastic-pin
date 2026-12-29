@@ -53,6 +53,53 @@ flowchart LR
 * **Calibrated Adaptive Watermarks:** Automatically detects GPU/Host hardware and sets `reclaim_watermark = clamp(8% * HostRAM, 1024, 2048)` MiB with a `+512 MiB` hysteresis band alongside Linux PSI stall monitoring.
 * **Portable C ABI & PyTorch Engine:** Clean C API (`include/elastic_pin/c_api.h`) with zero-copy ctypes bindings, `scikit-build-core` packaging, and a drop-in HuggingFace LLM streaming engine (`ElasticModelEngine`).
 
+## MoE 3-Tier Expert Cache, Fused NF4 & CUDA Graphs (`v0.9.0`)
+
+`v0.9.0` introduces **`MoEExpertSlabCache`** for Mixture-of-Experts LLMs alongside **L1-LUT Fused Top-K NF4 Triton kernels** (`123.8 GB/s` on SM 7.5), **hardware-calibrated per-layer makespan scheduling**, and **`CUDAGraphDecoder`** over HuggingFace `StaticCache`. Under a tight **1 GiB expert VRAM budget**, Split-Phase Fused 3-Tier offloading overlaps Tier-1 hits with non-blocking Tier-2 pinned H2D DMA to reach **34.16 tok/s** (`1,964 MiB` total VRAM, zero blocking DMA); when experts fit in 6 GiB VRAM, **`CUDAGraphDecoder`** eliminates Python launch overhead to hit **101.40 tok/s (`9.86 ms/tok`)** with bit-exact logits (`64/64` exact tokens, `0.0000` max logit diff vs eager `DynamicCache`).
+
+![v0.9.0 OLMoE-1B-7B 3-Tier & CUDA Graph Benchmark](docs/assets/v090_moe_slab_cache.png)
+
+| Mode (`OLMoE-1B-7B-0125-Instruct`, GTX 1660 Ti) | VRAM Slots | Decode Speed | Latency | T1 Hit | `T2f / T2b / T3c` | TTFT | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| FP16 LRU + 3-Tier Fallback | 291 / 1024 | 10.11 tok/s | 98.90 ms | 54.0% | `3504 / 0 / 265` | 9,520 ms | 4,424 MiB |
+| FP16 LFU GPU-Only (No CPU) | 289 / 1024 | 11.97 tok/s | 83.54 ms | 58.5% | `3301 / 97 / 0` | 9,302 ms | 4,400 MiB |
+| FP16 LFU Dynamic Makespan (`Auto`) | 291 / 1024 | 13.13 tok/s | 76.14 ms | 59.8% | `1414 / 0 / 1879` | 9,595 ms | 4,424 MiB |
+| NF4 1GB 3-Tier (Unfused Warm T2) | 321 / 1024 | 20.81 tok/s | 48.05 ms | 60.9% | `3205 / 0 / 0` | 1,262 ms | **1,964 MiB** |
+| **NF4 1GB 3-Tier (Fused Warm T2)** | **321 / 1024** | **34.16 tok/s** *(3.38×)* | **29.27 ms** | **62.4%** | **`3078 / 0 / 0`** | **1,261 ms** | **1,964 MiB** |
+| **NF4 6GB Full-Resident (Eager Fused)** | **1024 / 1024** | **50.78 tok/s** *(5.02×)* | **19.69 ms** | **100.0%** | `0 / 0 / 0` | **1,176 ms** | 4,204 MiB |
+| **NF4 6GB Full-Resident (CUDA Graph)** | **1024 / 1024** | **101.40 tok/s** *(10.03×)* | **9.86 ms** | **100.0%** | `0 / 0 / 0` | **1,183 ms** | 4,226 MiB |
+
+* **123.8 GB/s Fused Top-K NF4 on Turing (SM 7.5):** Replacing 15-op register mux trees with 16-entry L1 constant LUTs and group-level scaling lifted 8-expert fused SwiGLU throughput from `68.7 → 123.8 GB/s` (`0.216 ms/layer`, `3.45 ms` across all 16 layers), and slot-indirection + in-place `accum` brings the same 2-kernel fusion to 3-tier dynamic offloading (`+64.2%` over unfused NF4 3-tier).
+* **Zero-Stall 3-Tier Offloading & Hardware Calibration:** `EvictionPolicy::LFU_DECAY` + `try_copy_to_device_if_pinned` + live PCIe/CPU calibration (`calibrate.py`) eliminate blocking demand pins (`T2b=0, d_pins=0`) while adapting automatically across FP16 and NF4 makespan regimes.
+* **Reusable `CUDAGraphDecoder` (`+22 MiB`, `135 ms` Capture):** Captures the decode step once with GPU-side in-place causal masks and resets `StaticCache` in-place between variable-length prompts without recapturing.
+
+```python
+import torch
+from transformers import AutoTokenizer
+from elastic_pin import CUDAGraphDecoder
+from elastic_pin.moe import load_elastic_olmoe
+
+model_id = "allenai/OLMoE-1B-7B-0125-Instruct"
+tok = AutoTokenizer.from_pretrained(model_id)
+
+# 1) Full-resident NF4 + CUDA Graph decode (~101 tok/s on GTX 1660 Ti)
+model, cache = load_elastic_olmoe(model_id, quant="nf4", group_size=64, preload_if_fits=True)
+with CUDAGraphDecoder(model, max_cache_len=512, moe_cache=cache) as decoder:
+    res = decoder.generate(tok("Explain MoE routing:\n", return_tensors="pt").input_ids.cuda(), max_new_tokens=64)
+    print(f"{res.tok_per_s:.1f} tok/s:", tok.decode(res.token_ids, skip_special_tokens=True))
+cache.close()
+
+# 2) Tight 1 GiB VRAM budget — Split-Phase Fused 3-Tier (~34 tok/s at <2 GiB peak VRAM)
+model, cache = load_elastic_olmoe(model_id, quant="nf4", vram_budget_mb=1024.0, preload_if_fits=False)
+cache.wait_tier2_warm()
+```
+
+```bash
+# Reproduce v0.9.0 OLMoE-1B-7B benchmark suite & chart
+PYTHONPATH=python python benchmarks/bench_moe.py
+python scripts/plot_v090_moe.py
+```
+
 ## Elastic KV Cache for 16K–32K Contexts (`v0.8.0`)
 
 `v0.8.0` introduces `ElasticKVCache` — a HuggingFace `transformers`-compatible KV cache backed by `ANONYMOUS_PERSISTENT` 2 MiB-aligned host slabs (`MADV_PAGEOUT` lossless reclaim). Using a token-major `[max_seq_len, 2, B, H, D]` layout, it appends only newly generated tokens over `d2h_stream` (`kv_d2h_mb == kv_active_mb`), overlaps next-layer H2D DMA into double-buffered GPU slots (`100%` prefetch hit rate), and bounds GPU KV workspace to **~196 MiB at 32K context** (`9.1x` smaller than native `DynamicCache`'s `1,791.5 MiB`).
@@ -282,7 +329,8 @@ PYTHONPATH=python python scripts/plot_v050_quant4.py
 | **`v0.6.0`** ✅ | **P0 · `WeightCodec` Plugin Interface** | Shipped `WeightCodec` / `LayerBinding` registry, FP32 NF4 pre-quantization staging, and zero-repack `AWQCodec` (GGUF deferred as optional plugin). |
 | **`v0.7.0`** ✅ | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
 | **`v0.8.0`** ✅ | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
-| **`v0.9.0`** | **P2 · MoE Expert Slab Cache & Multi-Arch Dispatch** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier VRAM/Pinned/CPU expert dispatch, and hardware-aware SM 7.5 / 8.x / 9.x+ kernels. |
+| **`v0.9.0`** ✅ | **P2 · MoE Expert Slab Cache, Fused NF4 & CUDA Graphs** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier Split-Phase Fused NF4 (`34.16 tok/s` @ 1 GiB), hardware calibration, SM 7.5/8.x/9.x+ dispatch, and `CUDAGraphDecoder` (`101.40 tok/s`). |
+| **`v0.9.x`** | **Generic MoE Loader & Large AWQ MoE** | Architecture-agnostic MoE loader (Shared Experts, Qwen2/Qwen3-MoE, Mixtral) and zero-repack AWQ MoE streaming for 15B–30B MoE models on 6–12 GiB GPUs. |
 | **`v1.0.0`** | **P3 · Ecosystem Integration & Serving** | One-line `diffusers` / `accelerate` hooks, cross-platform pressure fallback, and `elastic-pin serve` (OpenAI-compatible `/v1/chat/completions` + `/metrics`). |
 
 ## Documentation

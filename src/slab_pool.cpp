@@ -265,6 +265,9 @@ ElasticPinPool::ElasticPinPool(const PoolConfig& cfg)
 
   slabs_.resize(cfg_.num_slabs);
   prepin_queued_.assign(cfg_.num_slabs, 0);
+  lfu_decay_interval_ = cfg_.lfu_decay_interval > 0
+                            ? cfg_.lfu_decay_interval
+                            : std::max<size_t>(cfg_.num_slabs * 2, 256);
   for (size_t i = 0; i < cfg_.num_slabs; ++i) {
     slabs_[i].id = i;
     slabs_[i].ptr = static_cast<char*>(aligned_base_) + i * kSlabSizeBytes;
@@ -374,6 +377,21 @@ void ElasticPinPool::lru_remove_locked(SlabMeta& s) {
   s.in_lru = false;
 }
 
+void ElasticPinPool::touch_lfu_locked(SlabMeta& s) {
+  constexpr uint32_t kMaxFreq = (1U << 30);
+  if (s.lfu_freq < kMaxFreq) {
+    s.lfu_freq += 1;
+  }
+  s.lfu_last_seq = ++lfu_access_seq_;
+  lfu_touch_counter_ += 1;
+  if (lfu_touch_counter_ >= lfu_decay_interval_) {
+    lfu_touch_counter_ = 0;
+    for (auto& slab : slabs_) {
+      slab.lfu_freq >>= 1;
+    }
+  }
+}
+
 bool ElasticPinPool::pick_victim_locked(size_t& out_victim_id) {
   if (lru_.empty() || current_pinned_slabs_ <= cfg_.min_pinned_slabs) {
     return false;
@@ -387,6 +405,29 @@ bool ElasticPinPool::pick_victim_locked(size_t& out_victim_id) {
   if (pol == EvictionPolicy::MRU) {
     out_victim_id = lru_.front();
     return true;
+  }
+  if (pol == EvictionPolicy::LFU_DECAY) {
+    bool found = false;
+    size_t best_id = 0;
+    uint32_t best_freq = UINT32_MAX;
+    uint64_t best_seq = UINT64_MAX;
+    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+      const SlabMeta& s = slabs_[*it];
+      if (s.state != SlabState::SOFT_PINNED) continue;
+      if (!found || s.lfu_freq < best_freq ||
+          (s.lfu_freq == best_freq && s.lfu_last_seq < best_seq)) {
+        found = true;
+        best_id = s.id;
+        best_freq = s.lfu_freq;
+        best_seq = s.lfu_last_seq;
+        if (best_freq == 0 && best_seq == 0) break;
+      }
+    }
+    if (found) {
+      out_victim_id = best_id;
+      return true;
+    }
+    return false;
   }
 
   // CYCLIC_MIN: Walking backward from (cursor - 1) visits slabs in strictly
@@ -510,11 +551,13 @@ SlabLease ElasticPinPool::acquire(size_t slab_id) {
       lru_remove_locked(s);
       s.state = SlabState::ACTIVE_DMA;
       s.active_leases = 1;
+      touch_lfu_locked(s);
       stat_cache_hits_.fetch_add(1, std::memory_order_relaxed);
       return SlabLease(this, slab_id, s.ptr, s.valid_bytes, is_ro);
     }
     if (s.state == SlabState::ACTIVE_DMA) {
       s.active_leases++;
+      touch_lfu_locked(s);
       stat_cache_hits_.fetch_add(1, std::memory_order_relaxed);
       return SlabLease(this, slab_id, s.ptr, s.valid_bytes, is_ro);
     }
@@ -535,6 +578,7 @@ SlabLease ElasticPinPool::acquire(size_t slab_id) {
     }
     s.state = SlabState::ACTIVE_DMA;
     s.active_leases = 1;
+    touch_lfu_locked(s);
     current_pinned_slabs_++;
     stat_demand_pins_.fetch_add(1, std::memory_order_relaxed);
     cv_.notify_all();
@@ -570,10 +614,12 @@ SlabRangeLease ElasticPinPool::acquire_range(size_t first_slab, size_t count) {
         lru_remove_locked(s);
         s.state = SlabState::ACTIVE_DMA;
         s.active_leases = 1;
+        touch_lfu_locked(s);
         already_held.push_back(sid);
         hits++;
       } else if (s.state == SlabState::ACTIVE_DMA) {
         s.active_leases++;
+        touch_lfu_locked(s);
         already_held.push_back(sid);
         hits++;
       } else {
@@ -630,6 +676,7 @@ SlabRangeLease ElasticPinPool::acquire_range(size_t first_slab, size_t count) {
         SlabMeta& s = slabs_[job.id];
         s.state = SlabState::ACTIVE_DMA;
         s.active_leases = 1;
+        touch_lfu_locked(s);
       }
       current_pinned_slabs_ += to_pin.size();
       stat_demand_pins_.fetch_add(to_pin.size(), std::memory_order_relaxed);
@@ -638,6 +685,113 @@ SlabRangeLease ElasticPinPool::acquire_range(size_t first_slab, size_t count) {
   }
 
   return SlabRangeLease(this, first_slab, count, base_ptr, total_valid, is_ro);
+}
+
+SlabRangeLease ElasticPinPool::try_acquire_range_if_pinned(size_t first_slab, size_t count,
+                                                           bool prepin_on_miss) {
+  if (count == 0 || first_slab >= cfg_.num_slabs || count > cfg_.num_slabs - first_slab) {
+    throw std::out_of_range("try_acquire_range_if_pinned slab bounds out of range");
+  }
+
+  const bool is_ro = (cfg_.backing_mode == BackingMode::FILE_BACKED_READONLY);
+  void* base_ptr = nullptr;
+  size_t total_valid = 0;
+  bool all_pinned = true;
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Reap completed DMA events opportunistically without blocking
+    poll_events_locked();
+
+    for (size_t i = 0; i < count; ++i) {
+      const SlabMeta& s = slabs_[first_slab + i];
+      if (s.state != SlabState::SOFT_PINNED && s.state != SlabState::ACTIVE_DMA) {
+        all_pinned = false;
+        break;
+      }
+    }
+
+    if (all_pinned) {
+      base_ptr = slabs_[first_slab].ptr;
+      for (size_t i = 0; i < count; ++i) {
+        SlabMeta& s = slabs_[first_slab + i];
+        if (s.state == SlabState::SOFT_PINNED) {
+          lru_remove_locked(s);
+          s.state = SlabState::ACTIVE_DMA;
+          s.active_leases = 1;
+        } else {
+          s.active_leases++;
+        }
+        touch_lfu_locked(s);
+        total_valid += s.valid_bytes;
+      }
+      access_cursor_slab_.store((first_slab + count) % cfg_.num_slabs, std::memory_order_release);
+      stat_cache_hits_.fetch_add(count, std::memory_order_relaxed);
+      stat_fast_path_hits_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      // Record LFU demand even on miss so frequently routed cold experts earn residency once pre-pinned
+      for (size_t i = 0; i < count; ++i) {
+        touch_lfu_locked(slabs_[first_slab + i]);
+      }
+      stat_fast_path_misses_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  if (!all_pinned) {
+    if (prepin_on_miss) {
+      prepin_range_async(first_slab, count);
+    }
+    return SlabRangeLease();
+  }
+
+  return SlabRangeLease(this, first_slab, count, base_ptr, total_valid, is_ro);
+}
+
+bool ElasticPinPool::try_acquire_host_range_raw(size_t first_slab, size_t count,
+                                                bool prepin_on_miss) {
+  if (count == 0 || first_slab >= cfg_.num_slabs || count > cfg_.num_slabs - first_slab) {
+    throw std::out_of_range("try_acquire_host_range_raw slab bounds out of range");
+  }
+
+  bool all_pinned = true;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    poll_events_locked();
+    for (size_t i = 0; i < count; ++i) {
+      const SlabMeta& s = slabs_[first_slab + i];
+      if (s.state != SlabState::SOFT_PINNED && s.state != SlabState::ACTIVE_DMA) {
+        all_pinned = false;
+        break;
+      }
+    }
+    if (all_pinned) {
+      for (size_t i = 0; i < count; ++i) {
+        SlabMeta& s = slabs_[first_slab + i];
+        if (s.state == SlabState::SOFT_PINNED) {
+          lru_remove_locked(s);
+          s.state = SlabState::ACTIVE_DMA;
+          s.active_leases = 1;
+        } else {
+          s.active_leases++;
+        }
+        touch_lfu_locked(s);
+      }
+      stat_cache_hits_.fetch_add(count, std::memory_order_relaxed);
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        touch_lfu_locked(slabs_[first_slab + i]);
+      }
+    }
+  }
+
+  if (!all_pinned && prepin_on_miss) {
+    prepin_range_async(first_slab, count);
+  }
+  return all_pinned;
+}
+
+void ElasticPinPool::release_host_range_raw(size_t first_slab, size_t count) {
+  release_range_immediate(first_slab, count);
 }
 
 void ElasticPinPool::release_range_immediate(size_t first_slab, size_t count) {
@@ -1093,6 +1247,8 @@ PoolStats ElasticPinPool::stats() const {
   st.bg_reclaims = stat_bg_reclaims_.load(std::memory_order_relaxed);
   st.dma_leases = stat_dma_leases_.load(std::memory_order_relaxed);
   st.psi_wakeups = stat_psi_wakeups_.load(std::memory_order_relaxed);
+  st.fast_path_hits = stat_fast_path_hits_.load(std::memory_order_relaxed);
+  st.fast_path_misses = stat_fast_path_misses_.load(std::memory_order_relaxed);
   st.psi_epoll_active = psi_monitor_ ? psi_monitor_->epoll_active() : false;
 
   for (const auto& s : slabs_) {

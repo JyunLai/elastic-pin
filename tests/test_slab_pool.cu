@@ -45,7 +45,7 @@ static uint8_t pattern_byte(size_t slab_id, size_t offset) {
 
 int main() {
   std::cout << "====================================================================\n";
-  std::cout << "  libelasticpin Portable Core Unit Tests (Tests 1 - 11)\n";
+  std::cout << "  libelasticpin Portable Core Unit Tests (Tests 1 - 14)\n";
   std::cout << "====================================================================\n";
 
   // --- Test 1: 2 MB Contiguous THP Arena & Retention ---
@@ -502,8 +502,182 @@ int main() {
     ::unlink(fadv_file.c_str());
   }
 
+  // ------------------------------------------------------------------
+  // Test 12: LFU_DECAY skewed MoE routing (beats LRU & adapts on phase shift)
+  // ------------------------------------------------------------------
+  {
+    auto run_skewed_workload = [](EvictionPolicy policy, uint64_t& phase1_hits, uint64_t& phase2_hits) {
+      PoolConfig cfg;
+      cfg.num_slabs = 16;
+      cfg.min_pinned_slabs = 0;
+      cfg.pre_pin_all = false;
+      cfg.enable_bg_daemon = false;
+      cfg.backing_mode = BackingMode::ANONYMOUS_EPHEMERAL;
+      cfg.eviction_policy = policy;
+      cfg.lfu_decay_interval = 32;
+
+      ElasticPinPool pool(cfg);
+      const size_t ram_cap = 6;
+      auto access_and_cap = [&](size_t sid) {
+        {
+          auto lease = pool.acquire(sid);
+          lease.release_now();
+        }
+        PoolStats st = pool.stats();
+        if (st.pinned_slabs > ram_cap) {
+          pool.reclaim_now(st.pinned_slabs - ram_cap);
+        }
+      };
+
+      // Phase 1: Hot set {0,1,2,3} interleaved with cold sequential scans {4..15}
+      for (int round = 0; round < 6; ++round) {
+        for (size_t h = 0; h < 4; ++h) access_and_cap(h);
+        for (size_t h = 0; h < 4; ++h) access_and_cap(h);
+        for (int c = 0; c < 4; ++c) {
+          size_t cold = 4 + ((round * 4 + c) % 12);
+          access_and_cap(cold);
+        }
+      }
+      phase1_hits = pool.stats().cache_hits;
+
+      // Phase 2: Topic shift! New hot set {8,9,10,11} takes over while {0..7} go cold.
+      uint64_t before_p2 = pool.stats().cache_hits;
+      for (int round = 0; round < 10; ++round) {
+        for (size_t h = 8; h < 12; ++h) access_and_cap(h);
+        for (size_t h = 8; h < 12; ++h) access_and_cap(h);
+        size_t cold = (round * 2) % 8;
+        access_and_cap(cold);
+        access_and_cap((cold + 1) % 8);
+      }
+      phase2_hits = pool.stats().cache_hits - before_p2;
+    };
+
+    uint64_t lru_p1 = 0, lru_p2 = 0;
+    uint64_t lfu_p1 = 0, lfu_p2 = 0;
+    run_skewed_workload(EvictionPolicy::LRU, lru_p1, lru_p2);
+    run_skewed_workload(EvictionPolicy::LFU_DECAY, lfu_p1, lfu_p2);
+
+    CHECK(lfu_p1 > lru_p1, "Expected LFU_DECAY to outperform LRU on skewed MoE hot-set");
+    CHECK(lfu_p2 >= 60, "Expected LFU_DECAY to adapt via half-life decay on topic shift");
+    std::cout << "[Test 12] LFU_DECAY skewed routing + phase shift: PASS | "
+              << "Phase1 hits: LFU_DECAY=" << lfu_p1 << " vs LRU=" << lru_p1
+              << " | Phase2 adapted hits=" << lfu_p2 << "\n";
+  }
+
+  // ------------------------------------------------------------------
+  // Test 13: Non-blocking try_acquire_range_if_pinned fast path
+  // ------------------------------------------------------------------
+  {
+    PoolConfig cfg;
+    cfg.num_slabs = 12;
+    cfg.min_pinned_slabs = 0;
+    cfg.pre_pin_all = false;
+    cfg.enable_bg_daemon = true;
+    cfg.backing_mode = BackingMode::ANONYMOUS_EPHEMERAL;
+    cfg.eviction_policy = EvictionPolicy::LFU_DECAY;
+    cfg.reclaim_watermark_mb = 0.0;
+    cfg.safe_watermark_mb = 0.0;
+    cfg.prepin_pace_delay_us = 0;
+    cfg.monitor_poll_ms = 5;
+
+    ElasticPinPool pool(cfg);
+
+    auto l0 = pool.try_acquire_range_if_pinned(0, 4, /*prepin_on_miss=*/false);
+    CHECK(!l0.valid(), "Expected miss on RECLAIMED slabs");
+    PoolStats st0 = pool.stats();
+    CHECK(st0.demand_pins == 0 && st0.fast_path_misses == 1 && st0.fast_path_hits == 0,
+          "Miss must not trigger synchronous demand pin");
+
+    {
+      auto warm = pool.acquire_range(0, 2);
+      warm.release_now();
+    }
+    auto l1 = pool.try_acquire_range_if_pinned(0, 4, /*prepin_on_miss=*/true);
+    CHECK(!l1.valid(), "Expected atomic miss on partially pinned range");
+    CHECK(pool.slab_state(0) == SlabState::SOFT_PINNED && pool.slab_state(1) == SlabState::SOFT_PINNED,
+          "Already-pinned slabs must remain SOFT_PINNED on partial miss");
+
+    for (int t = 0; t < 400; ++t) {
+      if (pool.slab_state(2) == SlabState::SOFT_PINNED && pool.slab_state(3) == SlabState::SOFT_PINNED) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    auto l2 = pool.try_acquire_range_if_pinned(0, 4, /*prepin_on_miss=*/false);
+    CHECK(l2.valid() && l2.count() == 4, "Expected fast-path hit after background warm-up");
+    l2.release_now();
+
+    PoolStats st2 = pool.stats();
+    CHECK(st2.fast_path_hits == 1 && st2.fast_path_misses == 2 && st2.demand_pins == 2,
+          "Unexpected fast-path counters");
+    std::cout << "[Test 13] Non-blocking try_acquire_range_if_pinned: PASS | "
+              << "fast_hits=" << st2.fast_path_hits << " fast_misses=" << st2.fast_path_misses
+              << " bg_prepins=" << st2.bg_prepins << " demand_pins=" << st2.demand_pins << "\n";
+  }
+
+  // ------------------------------------------------------------------
+  // Test 14: Shared host_base_ptr + non-blocking pinned host lease (zero DONTNEED fault)
+  // ------------------------------------------------------------------
+  {
+    const std::string host_file = "/tmp/ep_test14_shared_host.bin";
+    const size_t total_slabs = 8;
+    {
+      std::ofstream ofs(host_file, std::ios::binary | std::ios::trunc);
+      std::vector<uint8_t> slab_buf(kSlabSizeBytes);
+      for (size_t s = 0; s < total_slabs; ++s) {
+        std::fill(slab_buf.begin(), slab_buf.end(), static_cast<uint8_t>(0x30 + s));
+        ofs.write(reinterpret_cast<const char*>(slab_buf.data()), slab_buf.size());
+      }
+    }
+
+    PoolConfig cfg;
+    cfg.backing_mode = BackingMode::FILE_BACKED_READONLY;
+    cfg.backing_file_path = host_file;
+    cfg.num_slabs = total_slabs;
+    cfg.min_pinned_slabs = 0;
+    cfg.pre_pin_all = false;
+    cfg.enable_bg_daemon = false;
+
+    {
+      ElasticPinPool pool(cfg);
+      const uint8_t* base = static_cast<const uint8_t*>(pool.host_base_ptr());
+      CHECK(base != nullptr, "host_base_ptr must be non-null");
+
+      // Pin slabs 0..3 (triggers POSIX_FADV_DONTNEED on GeForce CoW fallback)
+      {
+        auto warm = pool.acquire_range(0, 4);
+        warm.release_now();
+      }
+
+      // Acquire non-blocking host lease on pinned slabs 0..3 -> must block reclaim!
+      bool acq_pinned = pool.try_acquire_host_range_raw(0, 4, false);
+      CHECK(acq_pinned, "Expected host lease acquisition to succeed on pinned slabs 0..3");
+      CHECK(pool.reclaim_now(4) == 0, "Leased host slabs must be immune to reclaim");
+
+      for (size_t s = 0; s < 4; ++s) {
+        uint8_t v0 = base[s * kSlabSizeBytes];
+        uint8_t v1 = base[s * kSlabSizeBytes + kSlabSizeBytes - 1];
+        CHECK(v0 == static_cast<uint8_t>(0x30 + s) && v1 == static_cast<uint8_t>(0x30 + s),
+              "Shared host_base_ptr data mismatch on pinned slab");
+      }
+      pool.release_host_range_raw(0, 4);
+      CHECK(pool.slab_state(0) == SlabState::SOFT_PINNED, "Released slab must return to SOFT_PINNED");
+
+      // Unpinned slabs 4..7: host lease returns false, yet direct file-backed read remains valid
+      bool acq_cold = pool.try_acquire_host_range_raw(4, 4, false);
+      CHECK(!acq_cold, "Expected host lease to return false on RECLAIMED slabs");
+      for (size_t s = 4; s < 8; ++s) {
+        uint8_t v = base[s * kSlabSizeBytes + 123];
+        CHECK(v == static_cast<uint8_t>(0x30 + s), "Shared host_base_ptr data mismatch on cold slab");
+      }
+      std::cout << "[Test 14] Shared host_base_ptr + Pinned Host Lease: PASS | "
+                << "pinned_protected=4 cold_readable=4\n";
+    }
+    ::unlink(host_file.c_str());
+  }
+
   std::cout << "====================================================================\n";
-  std::cout << "  ALL 11 PORTABLE CORE UNIT TESTS PASSED!\n";
+  std::cout << "  ALL 14 PORTABLE CORE UNIT TESTS PASSED!\n";
   std::cout << "====================================================================\n";
   return 0;
 }

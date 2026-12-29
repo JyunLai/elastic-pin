@@ -27,6 +27,7 @@ enum class EvictionPolicy : uint8_t {
   LRU = 0,         // Least Recently Used (general purpose)
   MRU = 1,         // Most Recently Used (evict just-finished slabs first)
   CYCLIC_MIN = 2,  // Approximate Belady's MIN for cyclic sequential scans (LLM layers)
+  LFU_DECAY = 3,   // Frequency-weighted eviction with periodic half-life decay (MoE experts)
 };
 
 enum class PressurePrepinMode : uint8_t {
@@ -60,6 +61,7 @@ inline const char* eviction_policy_name(EvictionPolicy p) {
     case EvictionPolicy::LRU:        return "LRU";
     case EvictionPolicy::MRU:        return "MRU";
     case EvictionPolicy::CYCLIC_MIN: return "CYCLIC_MIN";
+    case EvictionPolicy::LFU_DECAY:  return "LFU_DECAY";
   }
   return "UNKNOWN";
 }
@@ -91,6 +93,9 @@ struct PoolConfig {
   double safe_watermark_mb = 1792.0;     // Resume unswapped background pre-pinning above this
   size_t reclaim_batch_slabs = 32;       // 64 MiB per background reclaim cycle
 
+  // LFU_DECAY halving cadence (0 = auto: max(num_slabs * 2, 256) slab touches)
+  size_t lfu_decay_interval = 0;
+
   // Background pre-pin pacing (mitigates mmap_lock & driver lock contention)
   size_t prepin_pace_burst = 2;          // Slabs pinned per burst before yielding
   uint32_t prepin_pace_delay_us = 1000;  // Pause between bursts (0 = unthrottled)
@@ -114,6 +119,8 @@ struct PoolStats {
   uint64_t bg_reclaims = 0;      // slabs reclaimed (background + swap + manual)
   uint64_t dma_leases = 0;       // async cudaEvent-backed releases (1 per coalesced range)
   uint64_t psi_wakeups = 0;      // pressure events observed by PsiMonitor
+  uint64_t fast_path_hits = 0;   // non-blocking try_acquire_range_if_pinned hits
+  uint64_t fast_path_misses = 0; // non-blocking try_acquire_range_if_pinned misses
   size_t pinned_slabs = 0;       // current SOFT_PINNED + ACTIVE_DMA slabs
   size_t active_dma_slabs = 0;   // current ACTIVE_DMA slabs
   size_t reclaimed_slabs = 0;    // current RECLAIMED slabs

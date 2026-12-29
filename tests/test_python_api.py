@@ -91,3 +91,39 @@ def test_native_hardware_detection_and_policy_validation(tmp_path):
             assert hasattr(st, field), f"PoolStats missing field: {field}"
     finally:
         pool.close()
+
+
+def test_lfu_decay_and_nonblocking_fast_path():
+    import time
+    import torch
+    from elastic_pin import ElasticPinPool
+
+    with ElasticPinPool.create_anonymous(
+        num_slabs=8,
+        persistent=False,
+        eviction_policy="lfu_decay",
+        reclaim_wm_mb=0.0,
+        safe_wm_mb=0.0,
+        min_pinned_slabs=0,
+        enable_bg_daemon=True,
+        pre_pin_all=False,
+        prepin_pace_delay_us=0,
+    ) as pool:
+        dst = torch.empty(1024 * 1024, dtype=torch.uint8, device="cuda:0")
+        hit0 = pool.try_copy_to_device_if_pinned(
+            0, 1024 * 1024, dst.data_ptr(), prepin_on_miss=True
+        )
+        assert hit0 is False
+        for _ in range(200):
+            if pool.stats().pinned_slabs >= 1:
+                break
+            time.sleep(0.005)
+        hit1 = pool.try_copy_to_device_if_pinned(
+            0, 1024 * 1024, dst.data_ptr(), prepin_on_miss=False
+        )
+        torch.cuda.synchronize()
+        st = pool.stats()
+        assert hit1 is True
+        assert st.fast_path_hits == 1
+        assert st.fast_path_misses == 1
+        assert st.demand_pins == 0

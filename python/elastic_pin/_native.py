@@ -44,6 +44,8 @@ class _EpPoolStats(ctypes.Structure):
         ("bg_reclaims", ctypes.c_uint64),
         ("dma_leases", ctypes.c_uint64),
         ("psi_wakeups", ctypes.c_uint64),
+        ("fast_path_hits", ctypes.c_uint64),
+        ("fast_path_misses", ctypes.c_uint64),
         ("pinned_slabs", ctypes.c_size_t),
         ("active_dma_slabs", ctypes.c_size_t),
         ("reclaimed_slabs", ctypes.c_size_t),
@@ -82,6 +84,8 @@ class PoolStats:
     bg_reclaims: int
     dma_leases: int
     psi_wakeups: int
+    fast_path_hits: int
+    fast_path_misses: int
     pinned_slabs: int
     active_dma_slabs: int
     reclaimed_slabs: int
@@ -149,6 +153,22 @@ def _get_lib() -> ctypes.CDLL:
     lib.ep_pool_d2h_stream.argtypes = [ctypes.c_void_p]
     lib.ep_pool_d2h_stream.restype = ctypes.c_uint64
 
+    lib.ep_pool_host_base_ptr.argtypes = [ctypes.c_void_p]
+    lib.ep_pool_host_base_ptr.restype = ctypes.c_uint64
+
+    lib.ep_pool_try_acquire_host_range.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.ep_pool_try_acquire_host_range.restype = ctypes.c_int
+
+    lib.ep_pool_release_host_range.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.ep_pool_release_host_range.restype = ctypes.c_int
+
     lib.ep_pool_prepin_range_async.argtypes = [
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t
     ]
@@ -159,6 +179,13 @@ def _get_lib() -> ctypes.CDLL:
         ctypes.c_uint64, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t,
     ]
     lib.ep_pool_copy_to_device_async.restype = ctypes.c_int
+
+    lib.ep_pool_try_copy_to_device_if_pinned.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32), ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.ep_pool_try_copy_to_device_if_pinned.restype = ctypes.c_int
 
     lib.ep_pool_copy_from_device_async.argtypes = [
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
@@ -282,7 +309,7 @@ class ElasticPinPool:
         return obj
 
     def set_eviction_policy(self, policy: str) -> None:
-        mapping = {"lru": 0, "mru": 1, "cyclic_min": 2}
+        mapping = {"lru": 0, "mru": 1, "cyclic_min": 2, "lfu_decay": 3}
         if policy not in mapping:
             raise ValueError(f"Unsupported eviction_policy: {policy}")
         rc = self._lib.ep_pool_set_eviction_policy(
@@ -325,6 +352,43 @@ class ElasticPinPool:
     def d2h_stream_ptr(self) -> int:
         return int(self._lib.ep_pool_d2h_stream(self._handle))
 
+    @property
+    def host_base_ptr(self) -> int:
+        return int(self._lib.ep_pool_host_base_ptr(self._handle))
+
+    def try_acquire_host_range(
+        self,
+        byte_offset: int,
+        num_bytes: int,
+        prepin_on_miss: bool = False,
+    ) -> tuple[bool, int]:
+        acquired = ctypes.c_int32(0)
+        host_ptr = ctypes.c_uint64(0)
+        rc = self._lib.ep_pool_try_acquire_host_range(
+            self._handle,
+            int(byte_offset),
+            int(num_bytes),
+            1 if prepin_on_miss else 0,
+            ctypes.byref(acquired),
+            ctypes.byref(host_ptr),
+            self._err,
+            len(self._err),
+        )
+        if rc != 0:
+            raise RuntimeError(f"try_acquire_host_range failed: {self._err.value.decode()}")
+        return bool(acquired.value), int(host_ptr.value)
+
+    def release_host_range(self, byte_offset: int, num_bytes: int) -> None:
+        rc = self._lib.ep_pool_release_host_range(
+            self._handle,
+            int(byte_offset),
+            int(num_bytes),
+            self._err,
+            len(self._err),
+        )
+        if rc != 0:
+            raise RuntimeError(f"release_host_range failed: {self._err.value.decode()}")
+
     def prepin_range_async(self, byte_offset: int, num_bytes: int) -> None:
         rc = self._lib.ep_pool_prepin_range_async(
             self._handle, int(byte_offset), int(num_bytes), self._err, len(self._err)
@@ -350,6 +414,30 @@ class ElasticPinPool:
         )
         if rc != 0:
             raise RuntimeError(f"copy_to_device_async failed: {self._err.value.decode()}")
+
+    def try_copy_to_device_if_pinned(
+        self,
+        byte_offset: int,
+        num_bytes: int,
+        dst_gpu_ptr: int,
+        cuda_stream_ptr: int = 0,
+        prepin_on_miss: bool = True,
+    ) -> bool:
+        copied = ctypes.c_int32(0)
+        rc = self._lib.ep_pool_try_copy_to_device_if_pinned(
+            self._handle,
+            int(byte_offset),
+            int(num_bytes),
+            int(dst_gpu_ptr),
+            int(cuda_stream_ptr),
+            1 if prepin_on_miss else 0,
+            ctypes.byref(copied),
+            self._err,
+            len(self._err),
+        )
+        if rc != 0:
+            raise RuntimeError(f"try_copy_to_device_if_pinned failed: {self._err.value.decode()}")
+        return bool(copied.value)
 
     def copy_from_device_async(
         self,
@@ -393,6 +481,8 @@ class ElasticPinPool:
             bg_reclaims=raw.bg_reclaims,
             dma_leases=raw.dma_leases,
             psi_wakeups=raw.psi_wakeups,
+            fast_path_hits=raw.fast_path_hits,
+            fast_path_misses=raw.fast_path_misses,
             pinned_slabs=raw.pinned_slabs,
             active_dma_slabs=raw.active_dma_slabs,
             reclaimed_slabs=raw.reclaimed_slabs,
@@ -403,6 +493,12 @@ class ElasticPinPool:
         if getattr(self, "_handle", None) and self._handle.value:
             self._lib.ep_pool_destroy(self._handle)
             self._handle = ctypes.c_void_p(0)
+
+    def __enter__(self) -> "ElasticPinPool":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def __del__(self):
         self.close()
