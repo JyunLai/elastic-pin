@@ -100,6 +100,8 @@ PYTHONPATH=python python scripts/bench_kv_cache.py --kv-mode elastic_pin --conte
 python scripts/plot_v080_kv.py
 ```
 
+> **Future Work (`v0.8.x` Decode Optimization):** Profiling `Qwen2.5-7B-AWQ` on SM 7.5 revealed that 32K decode latency is dominated by PyTorch's `fmha_cutlassF_f16_aligned_32x128_rf_sm75` kernel (`688.1 ms/tok` at 32K, ~90% of wall time and ~4x slower than KV H2D DMA), not PCIe bandwidth. A GQA-aware Split-K FlashDecoding Triton kernel is deferred as follow-up work — see [`docs/v0.8.1_sdpa_decode_profile.md`](docs/v0.8.1_sdpa_decode_profile.md).
+
 ## Generic `nn.Module` Offloading & SDXL 1.0 Validation (`v0.7.0`)
 
 `v0.7.0` generalizes `libelasticpin` from CausalLM inference to **any PyTorch `nn.Module`** via `elastic_pin.offload(model, ...)`. A size-aware recursive partitioner splits oversized stages (such as SDXL UNet `down_blocks`/`up_blocks`) into bounded callable blocks while keeping small layers and tied weights resident, and a trace-driven double-buffered scheduler learns the runtime execution DAG on step 0 to overlap PCIe DMA and `prepin_range_async` lookahead on every subsequent step — with automatic fallback on dynamic branches.
