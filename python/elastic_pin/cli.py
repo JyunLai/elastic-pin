@@ -36,7 +36,7 @@ def main_run():
     parser.add_argument("--max-tokens", type=int, default=64, help="Max new tokens to generate")
     parser.add_argument("--backend", choices=["elastic_pin", "pageable"], default="elastic_pin",
                         help="Offloading backend")
-    parser.add_argument("--policy", choices=["lru", "mru", "cyclic_min"], default="cyclic_min",
+    parser.add_argument("--policy", choices=["lru", "mru", "cyclic_min", "lfu_decay"], default="cyclic_min",
                         help="Slab eviction policy under host RAM pressure")
     parser.add_argument("--resident-layers", type=str, default="auto",
                         help="Number of layers kept in VRAM ('auto' or integer, e.g. 0 for full streaming)")

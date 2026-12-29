@@ -99,6 +99,12 @@ class ElasticPinPool {
 
   SlabLease acquire(size_t slab_id);
   SlabRangeLease acquire_range(size_t first_slab, size_t count);
+  SlabRangeLease try_acquire_range_if_pinned(size_t first_slab, size_t count,
+                                             bool prepin_on_miss = true);
+  const void* host_base_ptr() const noexcept { return aligned_base_; }
+  bool try_acquire_host_range_raw(size_t first_slab, size_t count,
+                                  bool prepin_on_miss = false);
+  void release_host_range_raw(size_t first_slab, size_t count);
   void prepin_async(size_t slab_id);
   void prepin_range_async(size_t first_slab, size_t count);
   size_t reclaim_now(size_t max_slabs);
@@ -136,6 +142,8 @@ class ElasticPinPool {
     uint32_t active_leases = 0;
     bool in_lru = false;
     std::list<size_t>::iterator lru_it;
+    uint32_t lfu_freq = 0;
+    uint64_t lfu_last_seq = 0;
   };
 
   struct InFlightEvent {
@@ -156,6 +164,7 @@ class ElasticPinPool {
 
   void lru_insert_front_locked(SlabMeta& s);
   void lru_remove_locked(SlabMeta& s);
+  void touch_lfu_locked(SlabMeta& s);
   bool pick_victim_locked(size_t& out_victim_id);
   size_t poll_events_locked();
   cudaEvent_t pop_event_locked();
@@ -189,6 +198,9 @@ class ElasticPinPool {
   std::atomic<EvictionPolicy> eviction_policy_{EvictionPolicy::LRU};
   std::atomic<PressurePrepinMode> pressure_prepin_mode_{PressurePrepinMode::FADV_WILLNEED};
   std::atomic<size_t> access_cursor_slab_{0};
+  uint64_t lfu_touch_counter_ = 0;
+  uint64_t lfu_access_seq_ = 0;
+  size_t lfu_decay_interval_ = 256;
 
   std::vector<cudaEvent_t> free_events_;
   std::vector<InFlightEvent> in_flight_events_;
@@ -213,6 +225,8 @@ class ElasticPinPool {
   std::atomic<uint64_t> stat_bg_reclaims_{0};
   std::atomic<uint64_t> stat_dma_leases_{0};
   std::atomic<uint64_t> stat_psi_wakeups_{0};
+  std::atomic<uint64_t> stat_fast_path_hits_{0};
+  std::atomic<uint64_t> stat_fast_path_misses_{0};
 };
 
 }  // namespace elastic_pin

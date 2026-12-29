@@ -172,8 +172,8 @@ int ep_pool_set_eviction_policy(EpPoolHandle handle,
     write_err(err_buf, err_buf_len, "handle is null");
     return 1;
   }
-  if (policy < 0 || policy > 2) {
-    write_err(err_buf, err_buf_len, "Invalid eviction policy (expected 0=LRU, 1=MRU, 2=CYCLIC_MIN)");
+  if (policy < 0 || policy > 3) {
+    write_err(err_buf, err_buf_len, "Invalid eviction policy (expected 0=LRU, 1=MRU, 2=CYCLIC_MIN, 3=LFU_DECAY)");
     return 1;
   }
   handle->pool->set_eviction_policy(static_cast<elastic_pin::EvictionPolicy>(policy));
@@ -223,6 +223,74 @@ uintptr_t ep_pool_h2d_stream(EpPoolHandle handle) {
 
 uintptr_t ep_pool_d2h_stream(EpPoolHandle handle) {
   return handle ? reinterpret_cast<uintptr_t>(handle->pool->d2h_stream()) : 0;
+}
+
+uintptr_t ep_pool_host_base_ptr(EpPoolHandle handle) {
+  return handle ? reinterpret_cast<uintptr_t>(handle->pool->host_base_ptr()) : 0;
+}
+
+int ep_pool_try_acquire_host_range(EpPoolHandle handle,
+                                   size_t byte_offset,
+                                   size_t num_bytes,
+                                   int32_t prepin_on_miss,
+                                   int32_t* out_acquired,
+                                   uintptr_t* out_host_ptr,
+                                   char* err_buf,
+                                   size_t err_buf_len) {
+  if (!handle || !out_acquired || !out_host_ptr) {
+    write_err(err_buf, err_buf_len, "handle, out_acquired, or out_host_ptr is null");
+    return 1;
+  }
+  *out_acquired = 0;
+  *out_host_ptr = 0;
+  if (num_bytes == 0) {
+    *out_host_ptr = reinterpret_cast<uintptr_t>(handle->pool->host_base_ptr()) + byte_offset;
+    return 0;
+  }
+  try {
+    auto* pool = handle->pool.get();
+    if (!validate_range(pool, byte_offset, num_bytes, err_buf, err_buf_len)) {
+      return 1;
+    }
+    const size_t slab_sz = elastic_pin::kSlabSizeBytes;
+    const size_t first_slab = byte_offset / slab_sz;
+    const size_t last_slab = (byte_offset + num_bytes - 1) / slab_sz;
+    const size_t slab_count = last_slab - first_slab + 1;
+
+    *out_host_ptr = reinterpret_cast<uintptr_t>(pool->host_base_ptr()) + byte_offset;
+    const bool ok = pool->try_acquire_host_range_raw(first_slab, slab_count, prepin_on_miss != 0);
+    *out_acquired = ok ? 1 : 0;
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err_buf, err_buf_len, e.what());
+    return 2;
+  }
+}
+
+int ep_pool_release_host_range(EpPoolHandle handle,
+                               size_t byte_offset,
+                               size_t num_bytes,
+                               char* err_buf,
+                               size_t err_buf_len) {
+  if (!handle) {
+    write_err(err_buf, err_buf_len, "handle is null");
+    return 1;
+  }
+  if (num_bytes == 0) return 0;
+  try {
+    auto* pool = handle->pool.get();
+    if (!validate_range(pool, byte_offset, num_bytes, err_buf, err_buf_len)) {
+      return 1;
+    }
+    const size_t slab_sz = elastic_pin::kSlabSizeBytes;
+    const size_t first_slab = byte_offset / slab_sz;
+    const size_t last_slab = (byte_offset + num_bytes - 1) / slab_sz;
+    pool->release_host_range_raw(first_slab, last_slab - first_slab + 1);
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err_buf, err_buf_len, e.what());
+    return 2;
+  }
 }
 
 int ep_pool_prepin_range_async(EpPoolHandle handle,
@@ -305,6 +373,79 @@ int ep_pool_copy_to_device_async(EpPoolHandle handle,
 
     lease.release_on_stream(stream);
     pool->poll_events();
+    return 0;
+  } catch (const std::exception& e) {
+    write_err(err_buf, err_buf_len, e.what());
+    return 2;
+  }
+}
+
+int ep_pool_try_copy_to_device_if_pinned(EpPoolHandle handle,
+                                         size_t byte_offset,
+                                         size_t num_bytes,
+                                         uintptr_t dst_gpu_ptr,
+                                         uintptr_t cuda_stream_val,
+                                         int32_t prepin_on_miss,
+                                         int32_t* out_copied,
+                                         char* err_buf,
+                                         size_t err_buf_len) {
+  if (!handle || dst_gpu_ptr == 0 || !out_copied) {
+    write_err(err_buf, err_buf_len, "handle, dst_gpu_ptr, or out_copied is null");
+    return 1;
+  }
+  *out_copied = 0;
+  if (num_bytes == 0) {
+    *out_copied = 1;
+    return 0;
+  }
+  try {
+    auto* pool = handle->pool.get();
+    if (!validate_range(pool, byte_offset, num_bytes, err_buf, err_buf_len)) {
+      return 1;
+    }
+    cudaStream_t stream = cuda_stream_val
+                              ? reinterpret_cast<cudaStream_t>(cuda_stream_val)
+                              : pool->h2d_stream();
+
+    const size_t slab_sz = elastic_pin::kSlabSizeBytes;
+    const size_t first_slab = byte_offset / slab_sz;
+    const size_t last_slab = (byte_offset + num_bytes - 1) / slab_sz;
+    const size_t slab_count = last_slab - first_slab + 1;
+
+    auto lease = pool->try_acquire_range_if_pinned(first_slab, slab_count, prepin_on_miss != 0);
+    if (!lease.valid()) {
+      *out_copied = 0;
+      return 0;
+    }
+
+    const uint8_t* range_base = static_cast<const uint8_t*>(lease.cdata());
+    uint8_t* dst = reinterpret_cast<uint8_t*>(dst_gpu_ptr);
+
+    size_t remaining = num_bytes;
+    size_t cur_off = byte_offset;
+    size_t copied = 0;
+
+    while (remaining > 0) {
+      const size_t rel_slab = (cur_off / slab_sz) - first_slab;
+      const size_t in_slab_off = cur_off % slab_sz;
+      const size_t chunk = std::min(remaining, slab_sz - in_slab_off);
+      const uint8_t* src = range_base + rel_slab * slab_sz + in_slab_off;
+
+      cudaError_t err = cudaMemcpyAsync(dst + copied, src, chunk,
+                                        cudaMemcpyHostToDevice, stream);
+      if (err != cudaSuccess) {
+        write_err(err_buf, err_buf_len,
+                  std::string("cudaMemcpyAsync H2D (fast path) failed: ") + cudaGetErrorString(err));
+        return 3;
+      }
+
+      cur_off += chunk;
+      copied += chunk;
+      remaining -= chunk;
+    }
+
+    lease.release_on_stream(stream);
+    *out_copied = 1;
     return 0;
   } catch (const std::exception& e) {
     write_err(err_buf, err_buf_len, e.what());
@@ -404,6 +545,8 @@ int ep_pool_get_stats(EpPoolHandle handle, EpPoolStats* out,
     out->bg_reclaims = st.bg_reclaims;
     out->dma_leases = st.dma_leases;
     out->psi_wakeups = st.psi_wakeups;
+    out->fast_path_hits = st.fast_path_hits;
+    out->fast_path_misses = st.fast_path_misses;
     out->pinned_slabs = st.pinned_slabs;
     out->active_dma_slabs = st.active_dma_slabs;
     out->reclaimed_slabs = st.reclaimed_slabs;

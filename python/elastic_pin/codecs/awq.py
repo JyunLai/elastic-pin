@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from ..dispatch import detect_arch_profile
 from .base import DenseLayerBinding, LayerBinding, TensorWriter, WeightCodec, resolve_submodule
 
 try:
@@ -217,7 +218,8 @@ def awq_dequant_into(
         return out_fp16
 
     BLOCK_K = 32
-    BLOCK_N = 128
+    arch = detect_arch_profile(qweight.device.index or 0)
+    BLOCK_N = arch.awq_dequant.block_n
     grid = (triton.cdiv(K, BLOCK_K), triton.cdiv(N, BLOCK_N))
     _awq_dequant_kernel[grid](
         qweight,
@@ -233,7 +235,8 @@ def awq_dequant_into(
         GROUP_SIZE=group_size,
         BLOCK_K=BLOCK_K,
         BLOCK_N=BLOCK_N,
-        num_warps=4,
+        num_warps=arch.awq_dequant.num_warps,
+        num_stages=arch.awq_dequant.num_stages,
     )
     return out_fp16
 
@@ -260,9 +263,11 @@ def awq_gemv(
             y = y + bias.to(orig_dtype)
         return y.reshape(*orig_shape[:-1], N)
 
-    block_k = 32 if (group_size % 32 == 0) else 16
+    arch = detect_arch_profile(x_2d.device.index or 0)
+    cand_k = arch.awq_gemv.block_k
+    block_k = cand_k if (group_size % cand_k == 0) else (32 if (group_size % 32 == 0) else 16)
     assert group_size % block_k == 0, f"group_size={group_size} must be divisible by {block_k}"
-    block_n = 128
+    block_n = arch.awq_gemv.block_n
 
     x_in = x_2d if x_2d.dtype == torch.float16 else x_2d.to(torch.float16)
     out = torch.empty((M, N), dtype=torch.float16, device=x.device)
@@ -288,7 +293,8 @@ def awq_gemv(
         GROUP_SIZE=group_size,
         BLOCK_K=block_k,
         BLOCK_N=block_n,
-        num_warps=4,
+        num_warps=arch.awq_gemv.num_warps,
+        num_stages=arch.awq_gemv.num_stages,
     )
     if orig_dtype != torch.float16:
         out = out.to(orig_dtype)

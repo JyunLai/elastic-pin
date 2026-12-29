@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.9.0
+
+- **3-Tier MoE Expert Slab Cache (`python/elastic_pin/moe.py`, `MoEExpertSlabCache`, `load_elastic_olmoe`):** Added slab-backed 3-tier MoE expert management combining a contiguous VRAM slot cache with LFU-decay admission (**Tier 1**), non-blocking pinned DRAM H2D DMA via `ElasticPinPool` (**Tier 2**), and asynchronous CPU co-execution fallback (**Tier 3**).
+  - **C++ Core Extensions (`include/elastic_pin/`, `src/slab_pool.cpp`, `src/c_api.cpp`):** Added `EvictionPolicy::LFU_DECAY` with periodic counter halving, zero-block `try_copy_to_device_if_pinned` / `try_acquire_host_range_raw` fast paths, and shared read-only host base mapping for zero-copy Tier-3 CPU execution.
+  - **Multi-Arch Dispatch & Hardware Cost Calibration (`dispatch.py`, `calibrate.py`):** Added SM 7.5 / SM 8.x / SM 9.x+ architecture profiles and live PCIe H2D / CPU GEMV micro-benchmarking (with disk caching) to solve per-layer makespan co-execution budgets automatically.
+  - **Fused Top-K NF4 Triton Kernels with L1 LUT (`quant4.py`):** Implemented 2-kernel fused `nf4_moe_fused_swiglu` (Gate+Up+SiLU → Down+Weighted-Reduce) using 16-entry L1 constant lookup tables and group-level scaling, reaching **`123.8 GB/s`** (`0.216 ms/layer`, `3.45 ms` for 16 layers on GTX 1660 Ti) — up from `68.7 GB/s` with register mux trees — and generalized with slot-indirection + in-place `accum` for Split-Phase 3-tier offloading (overlapping Tier-1 compute with Tier-2 H2D DMA). Also upgraded `_nf4_gemv_kernel` and `_nf4_dequant_kernel` to L1 LUTs and added `wait_tier2_warm()` for deterministic Tier-2 warm-up.
+  - **Static KV Cache + CUDA Graph Decode (`cuda_graph.py`, `CUDAGraphDecoder`):** Added a reusable single-token CUDA Graph decoder over HuggingFace `StaticCache` with GPU-side in-place causal mask updates, multi-prompt `reset()` reuse, greedy and temperature/`top_p` sampling, and bit-exact logits parity (`max logit diff = 0.0000`, `64/64` exact tokens vs eager `DynamicCache`).
+- **Benchmarks (`allenai/OLMoE-1B-7B-0125-Instruct` on GTX 1660 Ti 6 GiB VRAM, PCIe 12.4 GB/s, 64 decode tokens after 16 warmup):**
+  - `FP16 LRU + 3-Tier Fallback` (`291` slots, `4,424 MiB` VRAM): `10.11 tok/s` (`98.9 ms/tok`), `T1=54.0%`, `TTFT=9,520 ms`.
+  - `FP16 LFU Dynamic Makespan (Auto)` (`291` slots, `4,424 MiB` VRAM): `13.13 tok/s` (`76.14 ms/tok`), `T1=59.8%`, `T2b=0`, `d_pins=0`.
+  - `NF4 1GB 3-Tier (Unfused Warm T2)` (`321` slots, `1,964 MiB` VRAM): `20.81 tok/s` (`48.05 ms/tok`), `T1=60.9%`, `T2b=0`, `TTFT=1,262 ms`.
+  - **`NF4 1GB 3-Tier (Fused Warm T2)`** (`321` slots, **`1,964 MiB`** VRAM): **`34.16 tok/s`** (`29.27 ms/tok`, **`+64.2%`** vs unfused, **`3.38x`** vs FP16 LRU), `T1=62.4%`, `T2b=0`, `d_pins=0`, `TTFT=1,261 ms`.
+  - **`NF4 6GB Full-Resident (Eager Fused)`** (`1,024` slots, `4,204 MiB` VRAM): **`50.78 tok/s`** (`19.69 ms/tok`, **`5.02x`** vs FP16 LRU), `T1=100.0%`, `TTFT=1,176 ms`.
+  - **`NF4 6GB Full-Resident (CUDA Graph)`** (`1,024` slots, `4,226 MiB` VRAM, `135 ms` capture): **`101.40 tok/s`** (`9.86 ms/tok`, **`2.00x`** vs Eager Fused, **`10.03x`** vs FP16 LRU), `T1=100.0%`, `TTFT=1,183 ms`, `64/64` exact token parity.
+- **Tests, Benchmarks & Visualization:** Added `tests/test_moe.py`, `tests/test_calibrate.py`, `tests/test_dispatch.py`, `tests/test_cuda_graph.py`, `benchmarks/bench_moe.py`, `scripts/plot_v090_moe.py`, and `docs/assets/v090_moe_slab_cache.png` (53/53 Python tests passing).
+
 ## v0.8.0
 
 - **Elastic KV Cache (`python/elastic_pin/kv_cache.py`, `ElasticKVCache` / `ElasticKVLayer`):** Added a HuggingFace `transformers`-compatible `Cache` backed by `ANONYMOUS_PERSISTENT` 2 MiB-aligned slabs (`MADV_PAGEOUT` lossless reclaim), enabling 16K–32K contexts on 6 GiB VRAM GPUs.
