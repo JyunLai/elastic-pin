@@ -1,7 +1,7 @@
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 from .dispatch import ArchProfile, KernelLaunchConfig, detect_arch_profile, resolve_arch_profile
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 __all__ = [
     "__version__",
