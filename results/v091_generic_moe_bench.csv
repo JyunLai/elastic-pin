@@ -1,0 +1,10 @@
+section,name,metric_primary,unit_primary,metric_secondary,unit_secondary,extra
+e2e,shared_expert_standalone_24L,7.63,ms/tok,217.6,GB/s,1584.1 MiB
+e2e,R1 Serial (Overlap OFF),20.42,tok/s,48.97,ms/tok,slots=312/1440;t1=31.1%;blk_fb=2
+e2e,R1 DMA Overlap (ON),22.96,tok/s,43.56,ms/tok,slots=312/1440;t1=35.2%;blk_fb=1
+e2e,R2 Serial (Overlap OFF),20.17,tok/s,49.58,ms/tok,slots=312/1440;t1=28.7%;blk_fb=0
+e2e,R2 DMA Overlap (ON),22.78,tok/s,43.9,ms/tok,slots=312/1440;t1=32.9%;blk_fb=0
+awq,unfused_dequant_mm_8exp,1.839,ms/layer,10.7,GB/s,"H=2048, I=768, top_k=8, g128"
+awq,unfused_awq_gemv_8exp,1.462,ms/layer,13.4,GB/s,"H=2048, I=768, top_k=8, g128"
+awq,fused_awq_moe_swiglu_8exp,0.154,ms/layer,127.3,GB/s,11.93x vs dequant
+awq,dense_awq_gemv,0.0562,ms,77.6,GB/s,"2048->4096, g128"

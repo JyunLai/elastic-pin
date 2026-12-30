@@ -1,0 +1,89 @@
+{
+  "e2e_qwen15_moe": {
+    "model": "Qwen/Qwen1.5-MoE-A2.7B-Chat",
+    "gpu": "NVIDIA GeForce GTX 1660 Ti",
+    "gpu_total_mib": 5761.8,
+    "gpu_free_after_load_mib": 565.9,
+    "peak_vram_mib": 4969.6,
+    "load_s": 2.11,
+    "warm_s": 5.12,
+    "vram_slots": 312,
+    "total_experts": 1440,
+    "overlap_layers_attached": 24,
+    "shared_expert_mib": 1584.1,
+    "shared_expert_ms": 7.63,
+    "shared_expert_gb_s": 217.6,
+    "parity_max_diff": 0.0,
+    "parity_top1_match": true,
+    "runs": [
+      {
+        "round": 1,
+        "mode": "Serial (Overlap OFF)",
+        "overlap_on": false,
+        "vram_slots": 312,
+        "total_experts": 1440,
+        "tok_s": 20.42,
+        "ms_tok": 48.97,
+        "t1_hit_pct": 31.1,
+        "blk_fb": 2,
+        "pinned_slabs": 3155,
+        "bg_reclaims": 64
+      },
+      {
+        "round": 1,
+        "mode": "DMA Overlap (ON)",
+        "overlap_on": true,
+        "vram_slots": 312,
+        "total_experts": 1440,
+        "tok_s": 22.96,
+        "ms_tok": 43.56,
+        "t1_hit_pct": 35.2,
+        "blk_fb": 1,
+        "pinned_slabs": 3156,
+        "bg_reclaims": 64
+      },
+      {
+        "round": 2,
+        "mode": "Serial (Overlap OFF)",
+        "overlap_on": false,
+        "vram_slots": 312,
+        "total_experts": 1440,
+        "tok_s": 20.17,
+        "ms_tok": 49.58,
+        "t1_hit_pct": 28.7,
+        "blk_fb": 0,
+        "pinned_slabs": 3156,
+        "bg_reclaims": 64
+      },
+      {
+        "round": 2,
+        "mode": "DMA Overlap (ON)",
+        "overlap_on": true,
+        "vram_slots": 312,
+        "total_experts": 1440,
+        "tok_s": 22.78,
+        "ms_tok": 43.9,
+        "t1_hit_pct": 32.9,
+        "blk_fb": 0,
+        "pinned_slabs": 3156,
+        "bg_reclaims": 64
+      }
+    ]
+  },
+  "awq_microbench": {
+    "shape": "H=2048, I=768, top_k=8, g128",
+    "bytes_per_layer": 19611648,
+    "fused_parity_max_diff": 0.000244,
+    "unfused_dequant_ms": 1.839,
+    "unfused_dequant_gb_s": 10.7,
+    "unfused_gemv_ms": 1.462,
+    "unfused_gemv_gb_s": 13.4,
+    "fused_moe_ms": 0.154,
+    "fused_moe_gb_s": 127.3,
+    "speedup_vs_dequant": 11.93,
+    "speedup_vs_gemv_loop": 9.48,
+    "dense_gemv_shape": "2048->4096, g128",
+    "dense_gemv_ms": 0.0562,
+    "dense_gemv_gb_s": 77.6
+  }
+}

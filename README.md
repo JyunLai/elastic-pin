@@ -57,18 +57,20 @@ flowchart LR
 
 `v0.9.1` generalizes Elastic-Pin beyond OLMoE with **`load_elastic_moe(...)`** — an architecture-agnostic loader covering **Qwen2-MoE / Qwen1.5-MoE (with Shared Experts), Qwen3-MoE, Mixtral (including legacy `w1/w2/w3` checkpoints), and OLMoE**. It introduces **4 KiB tight `.epmoe` packing**, **Shared-Expert × Tier-2 DMA Overlap**, **adaptive VRAM headroom scaling**, and **coalesced Fused Top-K AWQ Triton kernels**.
 
-On a **6 GiB GTX 1660 Ti** (`16 GiB` host RAM), `Qwen/Qwen1.5-MoE-A2.7B-Chat` (**14.3B**, 24 layers × 60 experts + `1,584 MiB` FP16 `shared_expert`) packs from `28.6 GB` down to **`6.16 GiB`** (`3,156` pinned slabs, `0` background reclaims) and runs **out-of-the-box at `22.81 tok/s` (`43.85 ms/tok`)** with zero blocking DMA and bit-exact Tier-1/Tier-2 parity (`0.00000000` max logit diff).
+On a **6 GiB NVIDIA GeForce GTX 1660 Ti** (`16 GiB` host RAM), `Qwen/Qwen1.5-MoE-A2.7B-Chat` (**14.3B**, 24 layers × 60 experts + `1584 MiB` FP16 `shared_expert`) packs from `28.6 GB` down to **`6.16 GiB`** (`3,156` pinned slabs, `0` background reclaims) and runs **out-of-the-box at `22.78–22.96 tok/s`** with zero blocking DMA (`blk_fb=0` in steady state) and bit-exact Tier-1/Tier-2 parity (`0.00000000` max logit diff).
 
-| Mode (`Qwen1.5-MoE-A2.7B-Chat`, GTX 1660 Ti, Default Auto) | VRAM Slots | Decode Speed | Latency | T1 Hit | `blk_fb` | Delta vs Serial |
+![v0.9.1 Generic MoE & Fused AWQ Benchmark](docs/assets/v091_generic_moe.png)
+
+| Mode (`Qwen1.5-MoE-A2.7B-Chat`, NVIDIA GeForce GTX 1660 Ti, Default Auto) | VRAM Slots | Decode Speed | Latency | T1 Hit | `blk_fb` | Delta vs Serial |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Serial `shared_expert` (Overlap OFF, Round 1) | 312 / 1440 | 20.13 tok/s | 49.68 ms | 30.3% | 4 | baseline |
-| **Shared-Expert × Tier-2 DMA Overlap (ON, Round 1)** | **312 / 1440** | **22.46 tok/s** | **44.52 ms** | **31.1%** | **1** | **`-5.16 ms` (+11.6%)** |
-| Serial `shared_expert` (Overlap OFF, Round 2) | 312 / 1440 | 20.49 tok/s | 48.81 ms | 32.2% | 0 | baseline |
-| **Shared-Expert × Tier-2 DMA Overlap (ON, Round 2)** | **312 / 1440** | **22.81 tok/s** | **43.85 ms** | **35.1%** | **0** | **`-4.96 ms` (+11.3%)** |
+| Serial `shared_expert` (Overlap OFF, Round 1) | 312 / 1440 | 20.42 tok/s | 48.97 ms | 31.1% | 2 | baseline |
+| **Shared-Expert × Tier-2 DMA Overlap (ON, Round 1)** | **312 / 1440** | **22.96 tok/s** | **43.56 ms** | **35.2%** | **1** | **`-5.41 ms` (+12.4%)** |
+| Serial `shared_expert` (Overlap OFF, Round 2) | 312 / 1440 | 20.17 tok/s | 49.58 ms | 28.7% | 0 | baseline |
+| **Shared-Expert × Tier-2 DMA Overlap (ON, Round 2)** | **312 / 1440** | **22.78 tok/s** | **43.90 ms** | **32.9%** | **0** | **`-5.68 ms` (+12.9%)** |
 
-* **Shared-Expert × Tier-2 DMA Overlap (`~67–69%` latency hidden):** Reorders `shared_expert(x)` after the lightweight router gate so Tier-2 H2D DMA launches immediately while `shared_expert` (`7.43 ms/tok` standalone) computes concurrently on `compute_stream` (`0.00000000` max logit diff vs serial).
-* **4 KiB Tight Packing & Fast Reload:** Compresses `Qwen1.5-MoE` routed experts to **`6.16 GiB`** (`27.48s` cold pack, **`1.31s` warm reload**) and scales default VRAM reserve to `min(1150 MiB, max(512 MiB, 10% total))` (`~614 MiB` on 6 GiB GPUs).
-* **Tuned Fused AWQ MoE & Dense GEMV (SM 7.5 Defaults):** `awq_moe_fused_swiglu` hits **`0.191 ms/layer` (`102.9 GB/s`)** on `Qwen3-30B-A3B` shape (`H=2048, I=768, top_k=8, g128`, **10.45×** faster than unfused), and coalesced `awq_gemv` (`2048→4096, g128`) hits **`0.054 ms` (`81.1 GB/s`)**.
+* **Shared-Expert × Tier-2 DMA Overlap (`-5.68 ms/tok` saved):** Reorders `shared_expert(x)` after the lightweight router gate so Tier-2 H2D DMA launches immediately while `shared_expert` (`7.63 ms/tok` standalone) computes concurrently on `compute_stream` (`0.00000000` max logit diff vs serial).
+* **4 KiB Tight Packing & Fast Reload:** Compresses `Qwen1.5-MoE` routed experts to **`6.16 GiB`** (`27.48s` cold pack, **`2.11s` warm reload**) and scales default VRAM reserve to `min(1150 MiB, max(512 MiB, 10% total))` (`566 MiB` free headroom after load).
+* **Tuned Fused AWQ MoE & Dense GEMV (SM 7.5 Defaults):** `awq_moe_fused_swiglu` hits **`0.154 ms/layer` (`127.3 GB/s`)** on `Qwen3-30B-A3B` shape (`H=2048, I=768, top_k=8, g128`, **`11.93×`** vs unfused Dequant+MM and **`9.48×`** vs GEMV loop), and coalesced `awq_gemv` (`2048->4096, g128`) hits **`0.0562 ms` (`77.6 GB/s`)**.
 
 ```python
 from transformers import AutoTokenizer
@@ -87,6 +89,12 @@ model, cache = load_elastic_moe(
     enable_cpu_fallback=False,
 )
 cache.wait_tier2_warm()
+```
+
+```bash
+# Reproduce v0.9.1 Generic MoE & Fused AWQ benchmark suite & chart
+PYTHONPATH=python python benchmarks/bench_generic_moe.py
+python scripts/plot_v091_generic_moe.py
 ```
 
 ## MoE 3-Tier Expert Cache, Fused NF4 & CUDA Graphs (`v0.9.0`)
@@ -366,7 +374,7 @@ PYTHONPATH=python python scripts/plot_v050_quant4.py
 | **`v0.7.0`** ✅ | **P1 · Generic `offload(nn.Module)`** | Trace-once Execution Unit scheduling replacing hardcoded decoder-layer discovery, extending elastic offload to VLMs and Diffusers (e.g., SDXL / FLUX). |
 | **`v0.8.0`** ✅ | **Elastic KV Cache** | `ANONYMOUS_PERSISTENT` pool + lossless `MADV_PAGEOUT` offloading with a HuggingFace-compatible `ElasticKVCache` for 16K–32K contexts on 6 GiB VRAM. |
 | **`v0.9.0`** ✅ | **P2 · MoE Expert Slab Cache, Fused NF4 & CUDA Graphs** | `lfu_decay` eviction, non-blocking `try_copy_to_device_if_pinned` fast path, 3-tier Split-Phase Fused NF4 (`34.16 tok/s` @ 1 GiB), hardware calibration, SM 7.5/8.x/9.x+ dispatch, and `CUDAGraphDecoder` (`101.40 tok/s`). |
-| **`v0.9.1`** ✅ | **Generic MoE Loader, Shared-Expert Overlap & Fused AWQ** | Architecture-agnostic `load_elastic_moe(...)`, 4 KiB tight `.epmoe` packing, Shared-Expert × Tier-2 DMA overlap (`22.81 tok/s` on 14.3B `Qwen1.5-MoE` @ 6 GiB), and tuned fused AWQ kernels (`102.9 GB/s` on SM 7.5). |
+| **`v0.9.1`** ✅ | **Generic MoE Loader, Shared-Expert Overlap & Fused AWQ** | Architecture-agnostic `load_elastic_moe(...)`, 4 KiB tight `.epmoe` packing, Shared-Expert × Tier-2 DMA overlap (`22.81 tok/s` on 14.3B `Qwen1.5-MoE` @ 6 GiB), and tuned fused AWQ kernels (`127.3 GB/s` on SM 7.5). |
 | **`v1.0.0`** | **P3 · Ecosystem Integration & Serving** | One-line `diffusers` / `accelerate` hooks, cross-platform pressure fallback, and `elastic-pin serve` (OpenAI-compatible `/v1/chat/completions` + `/metrics`). |
 
 ## Documentation
