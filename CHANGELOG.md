@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.9.1
+
+- **Generic MoE Loader & 4 KiB Tight Packing (`python/elastic_pin/moe_arch.py`, `python/elastic_pin/moe.py`, `load_elastic_moe`):** Extended Elastic-Pin beyond OLMoE with an architecture-agnostic MoE loader covering **Qwen2-MoE / Qwen1.5-MoE (with Shared Experts), Qwen3-MoE, Mixtral (including legacy `w1/w2/w3` checkpoints), and OLMoE**. Switched default `.epmoe` slab alignment to `4096` bytes (`slab_align_bytes=4096`), packing `Qwen1.5-MoE-A2.7B-Chat` (14.3B) routed experts from `28.6 GB` down to **`6.16 GiB`** (`3,156` pinned slabs, `0` background reclaims, `27.48s` cold pack, **`1.31s` warm reload**).
+  - **Shared-Expert × Tier-2 DMA Overlap (`_attach_shared_expert_dma_overlap`, `moe.py`):** Reordered `shared_expert` / `shared_expert_gate` execution after the router gate inside sparse MoE blocks so Tier-2 H2D DMA launches immediately while dense FP16 `shared_expert` (`7.43 ms/tok` standalone across 24 layers, `1,584.0 MiB`) computes concurrently on `compute_stream`, hiding ~67–69% of its latency with bit-exact parity (`0.00000000` max logit diff vs serial).
+  - **Adaptive VRAM Headroom (`moe.py`):** Replaced the hardcoded `1150 MiB` VRAM reserve with `min(1150 MiB, max(512 MiB, 10% total))` (`~576 MiB` reserved on GTX 1660 Ti `5,762 MiB`), raising out-of-the-box Tier-1 cache capacity to `307–312` slots without manual tuning.
+  - **Zero-Repack AutoAWQ & Coalesced Fused AWQ Kernels (`codecs/awq.py`, `dispatch.py`, `calibrate.py`):** Added zero-repack AWQ MoE streaming and fused 2-kernel Top-K SwiGLU (`awq_moe_fused_swiglu`) with tuned SM 7.5 defaults: **`0.191 ms/layer` (`102.9 GB/s`)** on `Qwen3-30B-A3B` shape (`H=2048, I=768, top_k=8, g128`, **`10.45x`** faster than unfused), and coalesced `awq_gemv` (`2048→4096, g128`) at **`0.054 ms` (`81.1 GB/s`)**.
+- **CI Optional-Torch Guard (`python/elastic_pin/__init__.py`, `tests/test_python_api.py`):** Guarded optional `torch` imports so CPU-only CI environments pass cleanly without requiring PyTorch (`3 passed, 1 skipped`).
+- **Benchmarks & Determinism (`Qwen/Qwen1.5-MoE-A2.7B-Chat` on GTX 1660 Ti 6 GiB VRAM / 16 GiB Host RAM, Default Auto `312` slots, 48 decode tokens after warmup):**
+  - `Serial shared_expert (Overlap OFF, Round 1)` (`T1=30.3%`, `blk_fb=4`): `20.13 tok/s` (`49.68 ms/tok`).
+  - **`Shared-Expert × Tier-2 DMA Overlap (ON, Round 1)`** (`T1=31.1%`, `blk_fb=1`): **`22.46 tok/s`** (`44.52 ms/tok`, **`-5.16 ms/tok`**, **`+11.6%`**).
+  - `Serial shared_expert (Overlap OFF, Round 2)` (`T1=32.2%`, `blk_fb=0`): `20.49 tok/s` (`48.81 ms/tok`).
+  - **`Shared-Expert × Tier-2 DMA Overlap (ON, Round 2)`** (`T1=35.1%`, `blk_fb=0`): **`22.81 tok/s`** (`43.85 ms/tok`, **`-4.96 ms/tok`**, **`+11.3%`**).
+  - **Determinism & DMA Sync Race Checks:** Warm Tier-1 repeat (`96/96` hits, `blk_fb=0`) `max_diff = 0.00000000`; pure Tier-2 DMA repeat (`slots=16`, `0/96` T1, `96` T2 DMA, `blk_fb=0`) `max_diff = 0.00000000`; Tier-1 warm vs pure Tier-2 DMA `max_diff = 0.00000000` (`top1_match=True`); Overlap OFF vs ON `max_diff = 0.00000000` (`top1_match=True`).
+- **Tests:** Added `tests/test_generic_moe.py` (including `test_qwen2_moe_shared_expert_dma_overlap_parity`); `60/60` Python tests passing (plus CPU-only CI simulation).
+
 ## v0.9.0
 
 - **3-Tier MoE Expert Slab Cache (`python/elastic_pin/moe.py`, `MoEExpertSlabCache`, `load_elastic_olmoe`):** Added slab-backed 3-tier MoE expert management combining a contiguous VRAM slot cache with LFU-decay admission (**Tier 1**), non-blocking pinned DRAM H2D DMA via `ElasticPinPool` (**Tier 2**), and asynchronous CPU co-execution fallback (**Tier 3**).
