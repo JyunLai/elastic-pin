@@ -617,3 +617,67 @@ def test_awq_moe_three_tier_fused_matches_unfused_and_cuda_graph(tmp_path: Path)
         assert err < 1e-2, f"3-tier fused vs unfused AWQ mismatch: {err}"
     finally:
         c_3t.close()
+
+
+def test_qwen2_moe_shared_expert_dma_overlap_parity(tmp_path: Path):
+    """Verify Qwen2-MoE attaches shared_expert x Tier-2 DMA overlap with exact prefill & decode parity."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from safetensors import torch as st_torch
+    from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
+
+    cfg = Qwen2MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=6,
+        num_experts_per_tok=2,
+        decoder_sparse_step=1,
+        norm_topk_prob=True,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(314)
+    ref = Qwen2MoeForCausalLM(cfg).eval()
+    with torch.no_grad():
+        for name, param in ref.named_parameters():
+            if param.ndim >= 2:
+                param.uniform_(-0.08, 0.08)
+            elif "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.zero_()
+
+    snap_dir = tmp_path / "qwen2_overlap"
+    snap_dir.mkdir()
+    (snap_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    sd_out = {k: v.detach().to(device="cpu", dtype=torch.float16).contiguous() for k, v in ref.state_dict().items()}
+    st_torch.save_file(sd_out, str(snap_dir / "model.safetensors"))
+
+    model, cache = load_elastic_moe(
+        snap_dir, quant="nf4", group_size=64, slab_align_bytes=4096,
+        num_vram_slots=4, preload_if_fits=False, warm_tier2_if_fits=False,
+        auto_calibrate=False, enable_cpu_fallback=False, cache_dir=tmp_path / "cache",
+    )
+    try:
+        assert all(getattr(l.mlp, "_elastic_shared_overlap", False) for l in model.model.layers)
+        with torch.no_grad():
+            inp_pf = torch.tensor([[3, 9, 15, 27]], device="cuda:0", dtype=torch.long)
+            cache._enable_shared_expert_overlap = True
+            l_pf_on = model(input_ids=inp_pf, use_cache=False).logits.float()
+            cache._enable_shared_expert_overlap = False
+            l_pf_off = model(input_ids=inp_pf, use_cache=False).logits.float()
+            assert (l_pf_on - l_pf_off).abs().max().item() < 5e-3
+
+            inp_dec = torch.tensor([[42]], device="cuda:0", dtype=torch.long)
+            cache._enable_shared_expert_overlap = True
+            l_dec_on = model(input_ids=inp_dec, use_cache=False).logits.float()
+            cache._enable_shared_expert_overlap = False
+            l_dec_off = model(input_ids=inp_dec, use_cache=False).logits.float()
+            assert (l_dec_on - l_dec_off).abs().max().item() < 5e-3
+    finally:
+        cache.close()

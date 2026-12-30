@@ -867,6 +867,7 @@ class MoEExpertSlabCache:
         self._slot_idx_gpu: List[Optional[torch.Tensor]] = [None, None]
         self._slot_wt_gpu: List[Optional[torch.Tensor]] = [None, None]
         self._enable_fused_3tier = True
+        self._enable_shared_expert_overlap: bool = True
         self._warm_target_slabs = 0
         self._cpu_executor = (
             concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(cpu_workers)))
@@ -1358,6 +1359,7 @@ class MoEExpertSlabCache:
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
+        overlap_fn: Optional[Callable[[], torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Zero-allocation decode fast path (num_tokens == 1) with LFU admission & scratch streaming."""
         if (
@@ -1371,6 +1373,9 @@ class MoEExpertSlabCache:
         ):
             top_k = top_k_index.shape[-1]
             if top_k == 0:
+                if overlap_fn is not None:
+                    s_out = overlap_fn()
+                    return s_out if s_out.dtype == hidden_states.dtype else s_out.to(hidden_states.dtype)
                 return torch.zeros_like(hidden_states)
             self._stat_total_calls += top_k
             self._stat_tier1_hits += top_k
@@ -1392,6 +1397,9 @@ class MoEExpertSlabCache:
                 dn_sc_off_f16=(gu_nb + gu_s_nb + dn_nb) // 2,
                 mid_holder=self._fused_mid_holder,
             )
+            if overlap_fn is not None:
+                s_out = overlap_fn()
+                out = out + (s_out if s_out.dtype == out.dtype else s_out.to(out.dtype))
             return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
 
         if (
@@ -1411,6 +1419,9 @@ class MoEExpertSlabCache:
         ):
             top_k = top_k_index.shape[-1]
             if top_k == 0:
+                if overlap_fn is not None:
+                    s_out = overlap_fn()
+                    return s_out if s_out.dtype == hidden_states.dtype else s_out.to(hidden_states.dtype)
                 return torch.zeros_like(hidden_states)
             self._stat_total_calls += top_k
             self._stat_tier1_hits += top_k
@@ -1436,7 +1447,13 @@ class MoEExpertSlabCache:
                 dn_sc_off_f16=(gu_nb + gu_z_nb + gu_s_nb + dn_nb + dn_z_nb) // 2,
                 mid_holder=self._fused_mid_holder,
             )
+            if overlap_fn is not None:
+                s_out = overlap_fn()
+                out = out + (s_out if s_out.dtype == out.dtype else s_out.to(out.dtype))
             return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
+
+        shared_out: Optional[torch.Tensor] = None
+        overlap_ran = False
 
         can_fuse_nf4_3tier = (
             self._enable_fused_3tier
@@ -1743,6 +1760,11 @@ class MoEExpertSlabCache:
                     slot.last_use_event.record(compute_stream)
                 out_initialized = True
 
+            # Overlap shared_expert on compute_stream while Tier-2 H2D DMA & Tier-3 CPU run in parallel
+            if overlap_fn is not None and not overlap_ran:
+                shared_out = overlap_fn()
+                overlap_ran = True
+
             # Phase 2: wait for Tier-2 DMA slots, then accumulate all ready misses in 2 kernels
             if tier2_dma_ready:
                 for _, _, slot in tier2_dma_ready:
@@ -1782,6 +1804,10 @@ class MoEExpertSlabCache:
                 out = self._compute_expert_gpu(hidden_states, slot, act_fn)
                 slot.last_use_event.record(compute_stream)
                 final_hidden_states.add_(out.to(final_hidden_states.dtype), alpha=wv)
+
+            if overlap_fn is not None and not overlap_ran:
+                shared_out = overlap_fn()
+                overlap_ran = True
 
             # Tier-2 DMA hits
             for _, wv, slot in tier2_dma_ready:
@@ -1845,6 +1871,16 @@ class MoEExpertSlabCache:
         for off in deferred_prepin:
             self.pool.prepin_range_async(off, raw_nbytes)
 
+        if overlap_fn is not None and not overlap_ran:
+            shared_out = overlap_fn()
+            overlap_ran = True
+        if shared_out is not None:
+            s_cast = shared_out if shared_out.dtype == final_hidden_states.dtype else shared_out.to(final_hidden_states.dtype)
+            if not out_initialized:
+                final_hidden_states.copy_(s_cast)
+                out_initialized = True
+            else:
+                final_hidden_states.add_(s_cast)
         if not out_initialized:
             final_hidden_states.zero_()
         self.pool.poll_events()
@@ -1857,12 +1893,13 @@ class MoEExpertSlabCache:
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
         act_fn: Callable[[torch.Tensor], torch.Tensor],
+        overlap_fn: Optional[Callable[[], torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Execute all routed experts for one layer across Tier-1 VRAM, Tier-2 Pinned DMA, and Tier-3 CPU."""
         num_tokens = hidden_states.shape[0]
         if num_tokens == 1:
             return self._forward_decode_single_token(
-                layer_idx, hidden_states, top_k_index, top_k_weights, act_fn
+                layer_idx, hidden_states, top_k_index, top_k_weights, act_fn, overlap_fn=overlap_fn
             )
 
         final_hidden_states = torch.zeros_like(hidden_states)
@@ -1881,6 +1918,9 @@ class MoEExpertSlabCache:
                         pair[1].append(k_pos)
 
         if not expert_routes:
+            if overlap_fn is not None:
+                s_out = overlap_fn()
+                final_hidden_states.add_(s_out if s_out.dtype == final_hidden_states.dtype else s_out.to(final_hidden_states.dtype))
             return final_hidden_states
 
         active_experts = list(expert_routes.keys())
@@ -2038,6 +2078,9 @@ class MoEExpertSlabCache:
             w = top_k_weights[tok_t, kpos_t].unsqueeze(-1)
             final_hidden_states.index_add_(0, tok_t, (out_gpu * w).to(final_hidden_states.dtype))
 
+        if overlap_fn is not None:
+            s_out = overlap_fn()
+            final_hidden_states.add_(s_out if s_out.dtype == final_hidden_states.dtype else s_out.to(final_hidden_states.dtype))
         self.pool.poll_events()
         return final_hidden_states
 
@@ -2142,10 +2185,63 @@ class ElasticMoEExperts(nn.Module):
         hidden_states: torch.Tensor,
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
+        overlap_fn: Optional[Callable[[], torch.Tensor]] = None,
     ) -> torch.Tensor:
         return self.cache.forward_layer_experts(
-            self.layer_idx, hidden_states, top_k_index, top_k_weights, self.act_fn
+            self.layer_idx, hidden_states, top_k_index, top_k_weights, self.act_fn, overlap_fn=overlap_fn
         )
+
+
+def _attach_shared_expert_dma_overlap(
+    mlp_mod: nn.Module,
+    elastic_experts: ElasticMoEExperts,
+) -> bool:
+    """Reorder shared_expert inside sparse MoE blocks so it overlaps with Tier-2 H2D DMA.
+
+    Standard Qwen2-MoE runs `shared_expert(x)` before `gate(x)` and `experts(...)`, serializing
+    dense FP16 compute with PCIe transfers. Running the tiny router gate first enqueues Tier-2
+    H2D DMA immediately, then computes `shared_expert` concurrently on compute_stream.
+    """
+    shared_mod = getattr(mlp_mod, "shared_expert", None)
+    if shared_mod is None:
+        shared_mod = getattr(mlp_mod, "shared_experts", None)
+    gate_mod = getattr(mlp_mod, "gate", None)
+    if shared_mod is None or gate_mod is None or not hasattr(gate_mod, "top_k"):
+        return False
+
+    shared_gate = getattr(mlp_mod, "shared_expert_gate", None)
+    orig_forward = mlp_mod.forward
+
+    def _overlapped_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            not getattr(elastic_experts.cache, "_enable_shared_expert_overlap", True)
+            or hidden_states.ndim != 3
+        ):
+            return orig_forward(hidden_states)
+        batch_size, sequence_length, hidden_dim = hidden_states.shape
+        hidden_states_reshaped = hidden_states.view(-1, hidden_dim)
+        gate_out = gate_mod(hidden_states_reshaped)
+        if not (isinstance(gate_out, tuple) and len(gate_out) == 3):
+            return orig_forward(hidden_states)
+        _, routing_weights, selected_experts = gate_out
+
+        def _compute_shared() -> torch.Tensor:
+            s_out = shared_mod(hidden_states_reshaped)
+            if shared_gate is not None:
+                s_out = torch.sigmoid(shared_gate(hidden_states_reshaped)) * s_out
+            return s_out
+
+        out = elastic_experts(
+            hidden_states_reshaped,
+            selected_experts,
+            routing_weights,
+            overlap_fn=_compute_shared,
+        )
+        return out.reshape(batch_size, sequence_length, hidden_dim)
+
+    mlp_mod.forward = _overlapped_forward
+    mlp_mod._elastic_shared_overlap = True
+    return True
 
 
 def load_elastic_olmoe(
@@ -2565,11 +2661,13 @@ def load_elastic_moe(
     # 4. Auto-size Tier-1 VRAM slot count from remaining free VRAM after non-experts are resident
     if num_vram_slots is None:
         torch.cuda.synchronize(dev)
-        free_bytes, _ = torch.cuda.mem_get_info(dev)
+        free_bytes, total_bytes = torch.cuda.mem_get_info(dev)
         if vram_budget_mb is not None:
             budget_bytes = int(vram_budget_mb * 1024 * 1024)
         else:
-            budget_bytes = max(0, free_bytes - int(1150 * 1024 * 1024))
+            # Scale KV/activation headroom by GPU size (~614 MiB on 6 GiB, capped at 1150 MiB on >=12 GiB)
+            reserve_bytes = min(int(1150 * 1024 * 1024), max(int(512 * 1024 * 1024), int(total_bytes * 0.10)))
+            budget_bytes = max(0, free_bytes - reserve_bytes)
         num_vram_slots = max(16, budget_bytes // manifest.raw_expert_bytes)
         num_vram_slots = min(num_vram_slots, manifest.num_layers * manifest.num_experts)
 
@@ -2638,7 +2736,10 @@ def load_elastic_moe(
             )
         orig_experts = getattr(mlp_mod, spec.experts_attr)
         act_fn = getattr(orig_experts, "act_fn", default_act_fn)
-        setattr(mlp_mod, spec.experts_attr, ElasticMoEExperts(moe_lidx, cache, act_fn))
+        elastic_experts = ElasticMoEExperts(moe_lidx, cache, act_fn)
+        setattr(mlp_mod, spec.experts_attr, elastic_experts)
+        if spec.has_shared_expert:
+            _attach_shared_expert_dma_overlap(mlp_mod, elastic_experts)
 
     # Sanity check: zero remaining meta parameters
     meta_left = [n for n, p in model.named_parameters() if p.is_meta]
