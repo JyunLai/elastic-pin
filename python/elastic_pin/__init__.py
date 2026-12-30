@@ -1,7 +1,7 @@
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 from .dispatch import ArchProfile, KernelLaunchConfig, detect_arch_profile, resolve_arch_profile
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 __all__ = [
     "__version__",
@@ -46,27 +46,38 @@ try:
         MoECacheStats,
         MoEExpertSlabCache,
         MoEManifest,
+        load_elastic_moe,
         load_elastic_olmoe,
         pack_moe_experts_from_tensors,
+        pack_moe_from_safetensors,
         pack_olmoe_from_safetensors,
     )
+    from .moe_arch import MoEArchSpec, detect_moe_arch
 
     __all__.extend([
         "ElasticMoEExperts",
+        "MoEArchSpec",
         "MoECacheStats",
         "MoEExpertSlabCache",
         "MoEManifest",
+        "detect_moe_arch",
+        "load_elastic_moe",
         "load_elastic_olmoe",
         "pack_moe_experts_from_tensors",
+        "pack_moe_from_safetensors",
         "pack_olmoe_from_safetensors",
     ])
 except ImportError:
     ElasticMoEExperts = None
+    MoEArchSpec = None
     MoECacheStats = None
     MoEExpertSlabCache = None
     MoEManifest = None
+    detect_moe_arch = None
+    load_elastic_moe = None
     load_elastic_olmoe = None
     pack_moe_experts_from_tensors = None
+    pack_moe_from_safetensors = None
     pack_olmoe_from_safetensors = None
 
 try:

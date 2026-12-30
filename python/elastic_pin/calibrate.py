@@ -131,7 +131,7 @@ class HardwareCalibration:
 
         t_dma = expert_mb * self.t_dma_per_mb_ms
         t_pin = expert_slabs * self.t_pin_per_slab_ms
-        if quant_mode == "nf4":
+        if quant_mode in ("nf4", "awq"):
             # NF4 expert on CPU pays dequant + GEMV; scale by raw quantized MB
             t_cpu_1 = expert_mb * self.t_cpu_nf4_1tok_per_mb_ms
             t_cpu_4 = t_cpu_1 * 1.15
