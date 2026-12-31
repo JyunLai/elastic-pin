@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.9.2
+
+- **INT8 Elastic KV Cache & Native CUDA Fused Flash-Decoding (`include/elastic_pin/kv_kernels.h`, `src/kv_kernels.cu`, `python/elastic_pin/kv_cache.py`):** Added per-head INT8 quantized KV slab storage with a split-K native CUDA Flash-Decoding kernel (`ep_kv_int8_flash_decode_f16`) that reads packed INT8 slabs directly without FP16 unpacking during decode, plus `ElasticKVCache.auto_configure()` (accounting for prefill `_active_kv` VRAM headroom) and `prefill_chunked()`. Fixed odd-layer double-buffer slot wrap-around aliasing during H2D prefetch.
+- **Native CUDA NF4 Decode Kernels (`include/elastic_pin/nf4_kernels.h`, `src/nf4_kernels.cu`, `python/elastic_pin/quant4.py`, `CMakeLists.txt`):** Added compiled `libelasticpin_kernels.so` with native CUDA single-token NF4 GEMV, fused `gate+up+SiLU`, and host-indexed routed MoE SwiGLU kernels.
+- **Hardware-Agnostic Auto-Probed Prefill GEMM & Direct `NF4 -> FP32` Dequant (`quant4.py`, `calibrate.py`):**
+  - Added empirical startup micro-probing (`probe_gemm_compute_dtype`, 1.25x hysteresis, disk-cached by `(gpu, cc, torch, cuda, driver)`, overridable via `ELASTIC_PIN_GEMM_DTYPE=auto|fp16|fp32`) to detect non-Tensor-Core / cuBLAS FP16 fallback stacks without hardcoding GPU models. Tensor Core GPUs stay zero-overhead FP16; non-Tensor-Core GPUs (e.g. GTX 1660 Ti TU116 on `cu135`: `0.44` FP16 vs `3.01` FP32 TFLOPS) automatically switch to direct `_nf4_dequant_fp32_kernel` (**`235.8 GB/s`**, `1.83x` faster than `FP16 + .float()`) + FP32 GEMM with automatic OOM fallback to FP16.
+  - Integrated GEMM dtype probing and self-healing legacy profile upgrades into `calibrate.py`.
+- **MoE Batched-Miss Scratch Slot Protection (`python/elastic_pin/moe.py`, `tests/test_moe_scratch_protection.py`):** Fixed a batched prefill scratch-slot aliasing race via in-flight scratch slot tracking and wave pipelining, and added `kv_reserve_mb` budgeting to `load_elastic_moe()`.
+- **Benchmarks (`Qwen/Qwen1.5-MoE-A2.7B-Chat` 14.3B NF4 + `quant_non_experts="shared_attn"` + INT8 Fused KV on GTX 1660 Ti 6 GiB VRAM / 16 GiB Host RAM, NIAH Passkey Recall):**
+  - **4K (`3,929` tok, `chunk=1024`, auto `res=24/24`):** TTFT `44.5s ->` **`12.0s` (`327.9 tok/s`, `3.71x`)**, decode **`24.00 tok/s`**, peak **`5,490.4 MiB`**, NIAH **`PASS`** (`739418`).
+  - **16K (`15,746` tok, `chunk=1024`, auto `res=3/24`):** TTFT `184.7s ->` **`60.3s` (`260.9 tok/s`, `3.06x`)**, decode **`6.97 tok/s`**, peak **`5,548.5 MiB`**, NIAH **`PASS`** (`941627`).
+  - **32K (`30,761` tok, `chunk=512`, auto `res=0/24`):** TTFT `404.1s ->` **`180.4s` (`170.5 tok/s`, `2.24x`)**, decode **`3.56 tok/s`**, peak **`5,559.7 MiB`**, NIAH **`PASS`** (`618394`).
+  - **4K `chunk_size=2048` (`res=0/24`):** TTFT **`9.39s` (`436.3 tok/s`, `4.64x`** vs legacy FP16 `chunk=512`).
+- **Tests:** `76/76` Python unit tests (`tests/test_moe_scratch_protection.py`, INT8 KV / fused Flash-Decode, direct `NF4 -> FP32` & GEMM probe, self-healing calibration) + `14/14` C++ core unit tests passing.
+
 ## v0.9.1
 
 - **Generic MoE Loader & 4 KiB Tight Packing (`python/elastic_pin/moe_arch.py`, `python/elastic_pin/moe.py`, `load_elastic_moe`):** Extended Elastic-Pin beyond OLMoE with an architecture-agnostic MoE loader covering **Qwen2-MoE / Qwen1.5-MoE (with Shared Experts), Qwen3-MoE, Mixtral (including legacy `w1/w2/w3` checkpoints), and OLMoE**. Switched default `.epmoe` slab alignment to `4096` bytes (`slab_align_bytes=4096`), packing `Qwen1.5-MoE-A2.7B-Chat` (14.3B) routed experts from `28.6 GB` down to **`6.16 GiB`** (`3,156` pinned slabs, `0` background reclaims, `27.48s` cold pack, **`1.31s` warm reload**).
