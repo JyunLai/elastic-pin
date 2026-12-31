@@ -11,7 +11,7 @@ import torch.nn as nn
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, DynamicCache
-from .kv_cache import ElasticKVCache
+from .kv_cache import ElasticKVCache, enable_elastic_flash_decode
 
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 from .codecs import LayerBinding, WeightCodec, resolve_codec, resolve_submodule
@@ -422,6 +422,8 @@ class ElasticModelEngine:
         kv_cache: object = "gpu",
         kv_max_seq_len: Optional[int] = None,
         kv_resident_layers: int = 0,
+        kv_quant: str = "none",
+        kv_fused_decode: bool = True,
         kv_gpu_chunk_tokens: int = 2048,
         kv_reclaim_wm_mb: float = -1.0,
         kv_safe_wm_mb: float = -1.0,
@@ -445,16 +447,21 @@ class ElasticModelEngine:
             cache_obj = kv_cache
         elif kv_cache in ("elastic_pin", "cpu_pageable"):
             req_max = kv_max_seq_len or max(4096, ((prompt_tokens + max_new_tokens + 1023) // 1024) * 1024)
+            use_fused = bool(kv_fused_decode and str(kv_quant).lower() == "int8")
             cache_obj = ElasticKVCache(
                 config=self.model.config,
                 max_seq_len=req_max,
                 resident_layers=kv_resident_layers,
                 backend=kv_cache,
+                kv_quant=kv_quant,
+                fused_decode=use_fused,
                 gpu_chunk_tokens=kv_gpu_chunk_tokens,
                 reclaim_wm_mb=kv_reclaim_wm_mb,
                 safe_wm_mb=kv_safe_wm_mb,
                 enable_bg_daemon=self.enable_bg_daemon,
             )
+            if use_fused:
+                enable_elastic_flash_decode(self.model, cache_obj)
             owns_kv = True
         elif kv_cache == "gpu":
             cache_obj = DynamicCache(config=self.model.config)

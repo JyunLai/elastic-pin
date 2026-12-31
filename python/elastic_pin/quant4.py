@@ -6,7 +6,11 @@ on top of libelasticpin's 2 MiB-aligned FILE_BACKED_READONLY slab pool:
   - Prefill (M > 1): coalesced fp16x2 dequant into a single shared matrix scratch + cuBLAS
 """
 
-from typing import List, Optional, Tuple
+import hashlib
+import json
+import os
+import time
+from typing import Dict, List, Optional, Tuple
 
 import os
 
@@ -190,6 +194,38 @@ if HAS_TRITON:
         lo_bits = w_lo.to(tl.uint16, bitcast=True).to(tl.int32)
         hi_bits = w_hi.to(tl.uint16, bitcast=True).to(tl.int32)
         tl.store(out_i32_ptr + offs_p, lo_bits | (hi_bits << 16), mask=mask)
+
+    @triton.jit
+    def _nf4_dequant_fp32_kernel(
+        qw_ptr,
+        sc_ptr,
+        lut_ptr,
+        out_i64_ptr,
+        total_bytes,
+        K_bytes,
+        HALF_GROUP: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs_p = pid * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+        mask = offs_p < total_bytes
+
+        row = offs_p // K_bytes
+        col_b = offs_p - row * K_bytes
+        grp = col_b // HALF_GROUP
+        num_grps = K_bytes // HALF_GROUP
+
+        qw = tl.load(qw_ptr + offs_p, mask=mask, other=0).to(tl.int32)
+        sc = tl.load(sc_ptr + row * num_grps + grp, mask=mask, other=0.0).to(tl.float32)
+
+        w_lo = tl.load(lut_ptr + (qw & 0x0F)) * sc
+        w_hi = tl.load(lut_ptr + ((qw >> 4) & 0x0F)) * sc
+
+        # Pack two adjacent fp32 values into a single little-endian int64 for coalesced 8B stores
+        lo_bits = w_lo.to(tl.uint32, bitcast=True).to(tl.uint64)
+        hi_bits = w_hi.to(tl.uint32, bitcast=True).to(tl.uint64)
+        packed = (lo_bits | (hi_bits << 32)).to(tl.int64, bitcast=True)
+        tl.store(out_i64_ptr + offs_p, packed, mask=mask)
 
     @triton.jit
     def _nf4_gemv_kernel(
@@ -488,9 +524,9 @@ def nf4_dequant_into(
     out_fp16: torch.Tensor,
     group_size: int = 64,
 ) -> torch.Tensor:
-    """Dequantize packed NF4 weights into an existing contiguous float16 buffer."""
+    """Dequantize packed NF4 weights into an existing contiguous float16 or float32 buffer."""
     out_f, k_bytes = qweight.shape
-    if not HAS_TRITON or not qweight.is_cuda or out_fp16.dtype != torch.float16:
+    if not HAS_TRITON or not qweight.is_cuda or out_fp16.dtype not in (torch.float16, torch.float32):
         out_fp16.copy_(dequantize_nf4_ref(qweight, scales, group_size, out_fp16.dtype))
         return out_fp16
 
@@ -498,18 +534,114 @@ def nf4_dequant_into(
     BLOCK_BYTES = 1024
     grid = (triton.cdiv(total_bytes, BLOCK_BYTES),)
     lut = _get_lut(qweight.device, torch.float32)
-    _nf4_dequant_kernel[grid](
-        qweight,
-        scales,
-        lut,
-        out_fp16.view(torch.int32),
-        total_bytes,
-        k_bytes,
-        HALF_GROUP=group_size // 2,
-        BLOCK_BYTES=BLOCK_BYTES,
-        num_warps=4,
-    )
+    if out_fp16.dtype == torch.float32:
+        _nf4_dequant_fp32_kernel[grid](
+            qweight,
+            scales,
+            lut,
+            out_fp16.view(torch.int64),
+            total_bytes,
+            k_bytes,
+            HALF_GROUP=group_size // 2,
+            BLOCK_BYTES=BLOCK_BYTES,
+            num_warps=4,
+        )
+    else:
+        _nf4_dequant_kernel[grid](
+            qweight,
+            scales,
+            lut,
+            out_fp16.view(torch.int32),
+            total_bytes,
+            k_bytes,
+            HALF_GROUP=group_size // 2,
+            BLOCK_BYTES=BLOCK_BYTES,
+            num_warps=4,
+        )
     return out_fp16
+
+
+
+import ctypes
+from pathlib import Path
+
+_NF4_CUDA_CHECKED = False
+_EP_NF4_GEMV_F16 = None
+_EP_NF4_GATE_UP_SILU_F16 = None
+_EP_NF4_MOE_FUSED_HOST_F16 = None
+_HOST_IDS_ARR = (ctypes.c_int32 * 16)()
+_HOST_WTS_ARR = (ctypes.c_float * 16)()
+_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
+def _current_cuda_stream_ptr(device: torch.device) -> int:
+    if _GET_RAW_STREAM is not None:
+        return int(_GET_RAW_STREAM(device.index if device.index is not None else 0))
+    return int(torch.cuda.current_stream(device).cuda_stream)
+
+
+def _load_nf4_cuda_kernels() -> bool:
+    global _NF4_CUDA_CHECKED, _EP_NF4_GEMV_F16, _EP_NF4_GATE_UP_SILU_F16, _EP_NF4_MOE_FUSED_HOST_F16
+    if _NF4_CUDA_CHECKED:
+        return _EP_NF4_GEMV_F16 is not None
+    _NF4_CUDA_CHECKED = True
+    if os.environ.get("ELASTIC_PIN_DISABLE_CUDA_KERNELS", "0") == "1":
+        return False
+
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "_lib" / "libelasticpin_kernels.so",
+        here.parent.parent / "build" / "libelasticpin_kernels.so",
+    ]
+    lib_path = None
+    for c in candidates:
+        if c.exists():
+            lib_path = str(c)
+            break
+    if lib_path is None:
+        return False
+    try:
+        lib = ctypes.CDLL(lib_path)
+        fn_gemv = lib.ep_nf4_gemv_f16
+        fn_gemv.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        fn_gemv.restype = ctypes.c_int
+
+        fn_gu = lib.ep_nf4_gate_up_silu_f16
+        fn_gu.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        fn_gu.restype = ctypes.c_int
+
+        fn_moe = lib.ep_nf4_moe_fused_swiglu_host_f16
+        fn_moe.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int, ctypes.c_void_p,
+        ]
+        fn_moe.restype = ctypes.c_int
+
+        _EP_NF4_GEMV_F16 = fn_gemv
+        _EP_NF4_GATE_UP_SILU_F16 = fn_gu
+        _EP_NF4_MOE_FUSED_HOST_F16 = fn_moe
+        return True
+    except Exception:
+        _EP_NF4_GEMV_F16 = None
+        _EP_NF4_GATE_UP_SILU_F16 = None
+        return False
+
+
+def has_native_nf4_cuda_kernels() -> bool:
+    return _load_nf4_cuda_kernels()
 
 
 def nf4_gemv(
@@ -525,6 +657,28 @@ def nf4_gemv(
     x_1d = x.reshape(-1)
     if not x_1d.is_contiguous():
         x_1d = x_1d.contiguous()
+
+    if (
+        qweight.is_cuda
+        and x_1d.dtype == torch.float16
+        and group_size in (64, 128)
+        and (k_bytes & 3) == 0
+        and (_EP_NF4_GEMV_F16 is not None or _load_nf4_cuda_kernels())
+    ):
+        y = torch.empty((out_f,), dtype=torch.float16, device=x_1d.device)
+        rc = _EP_NF4_GEMV_F16(
+            x_1d.data_ptr(),
+            qweight.data_ptr(),
+            scales.data_ptr(),
+            bias.data_ptr() if bias is not None else 0,
+            y.data_ptr(),
+            out_f,
+            k_bytes,
+            group_size,
+            _current_cuda_stream_ptr(x_1d.device),
+        )
+        if rc == 0:
+            return y.view(*orig_shape[:-1], out_f)
 
     if not HAS_TRITON or not qweight.is_cuda:
         w = dequantize_nf4_ref(qweight, scales, group_size, x.dtype)
@@ -573,6 +727,200 @@ def nf4_gemv(
     return y.view(*orig_shape[:-1], out_f)
 
 
+_GEMM_PROBE_SCHEMA = "gemm_probe_v1"
+_GEMM_DTYPE_CACHE: Dict[int, torch.dtype] = {}
+_GEMM_PROBE_STATS: Dict[int, Tuple[torch.dtype, float, float]] = {}
+
+
+def _parse_gemm_dtype_env() -> Optional[torch.dtype]:
+    raw = os.environ.get("ELASTIC_PIN_GEMM_DTYPE", "").strip().lower()
+    if raw in ("fp16", "float16", "half"):
+        return torch.float16
+    if raw in ("fp32", "float32", "float"):
+        return torch.float32
+    return None
+
+
+def _gemm_probe_fingerprint(dev_idx: int) -> str:
+    name = torch.cuda.get_device_name(dev_idx)
+    cc = torch.cuda.get_device_capability(dev_idx)
+    get_drv = getattr(torch._C, "_cuda_getDriverVersion", None)
+    drv = int(get_drv()) if callable(get_drv) else 0
+    payload = {
+        "schema": _GEMM_PROBE_SCHEMA,
+        "gpu": name,
+        "cc": f"{cc[0]}.{cc[1]}",
+        "torch": torch.__version__,
+        "cuda": str(torch.version.cuda),
+        "driver": drv,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+
+
+def select_gemm_dtype_from_timings(
+    t_fp16_ms: float, t_fp32_ms: float, *, fp32_speedup_threshold: float = 1.25
+) -> torch.dtype:
+    """Choose FP32 only when end-to-end FP32 is decisively faster (hysteresis >= 1.25x)."""
+    if t_fp32_ms > 0.0 and t_fp16_ms > t_fp32_ms * fp32_speedup_threshold:
+        return torch.float32
+    return torch.float16
+
+
+def set_gemm_compute_dtype(
+    dtype: Optional[torch.dtype], device: Optional[torch.device | int] = None
+) -> None:
+    """Explicitly pin (or clear with None) the cached GEMM compute dtype for a CUDA device."""
+    if device is None:
+        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev_idx = device.index if device.index is not None else 0
+    if dtype is None:
+        _GEMM_DTYPE_CACHE.pop(dev_idx, None)
+        _GEMM_PROBE_STATS.pop(dev_idx, None)
+    else:
+        _GEMM_DTYPE_CACHE[dev_idx] = dtype
+
+
+def clear_gemm_compute_dtype_cache() -> None:
+    _GEMM_DTYPE_CACHE.clear()
+    _GEMM_PROBE_STATS.clear()
+
+
+def probe_gemm_compute_dtype(
+    device: Optional[torch.device | int] = None,
+    *,
+    force: bool = False,
+    cache_dir: Optional[str | Path] = None,
+) -> Tuple[torch.dtype, float, float]:
+    """Empirically probe FP16 vs FP32 end-to-end GEMM throughput on this GPU+CUDA stack.
+
+    Returns (preferred_dtype, fp16_tflops, fp32_tflops). Results are cached on disk keyed
+    by (gpu_name, compute_cap, torch_version, cuda_version, driver_version).
+    """
+    if not torch.cuda.is_available():
+        return torch.float16, 0.0, 0.0
+
+    if device is None:
+        dev_idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        dev_idx = device
+    else:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+
+    if not force and dev_idx in _GEMM_PROBE_STATS:
+        return _GEMM_PROBE_STATS[dev_idx]
+
+    cdir = Path(cache_dir) if cache_dir is not None else (Path.home() / ".cache" / "elastic_pin")
+    fp = _gemm_probe_fingerprint(dev_idx)
+    cpath = cdir / f"gemm_probe_{fp}.json"
+
+    if not force and cpath.exists():
+        try:
+            d = json.loads(cpath.read_text(encoding="utf-8"))
+            if d.get("schema") == _GEMM_PROBE_SCHEMA and d.get("fingerprint") == fp:
+                dt = torch.float32 if d.get("preferred_dtype") == "float32" else torch.float16
+                res = (dt, float(d.get("fp16_tflops", 0.0)), float(d.get("fp32_tflops", 0.0)))
+                _GEMM_DTYPE_CACHE[dev_idx] = dt
+                _GEMM_PROBE_STATS[dev_idx] = res
+                return res
+        except Exception:
+            pass
+
+    dev = torch.device(f"cuda:{dev_idx}")
+    if torch.cuda.is_current_stream_capturing():
+        return torch.float16, 0.0, 0.0
+
+    # Pick probe shape that fits safely within available VRAM
+    try:
+        free_b, _ = torch.cuda.mem_get_info(dev_idx)
+    except Exception:
+        free_b = 512 * 1024 * 1024
+    if free_b >= 96 * 1024 * 1024:
+        M, N, K = 256, 2048, 2048
+    elif free_b >= 32 * 1024 * 1024:
+        M, N, K = 128, 1024, 1024
+    else:
+        _GEMM_DTYPE_CACHE[dev_idx] = torch.float16
+        return torch.float16, 0.0, 0.0
+
+    flops = 2.0 * M * N * K
+    try:
+        with torch.no_grad():
+            x16 = torch.randn((M, K), dtype=torch.float16, device=dev)
+            w16 = torch.randn((N, K), dtype=torch.float16, device=dev)
+            w32 = w16.float()
+
+            for _ in range(2):
+                _ = F.linear(x16, w16)
+                _ = F.linear(x16.float(), w32).half()
+            torch.cuda.synchronize(dev)
+
+            iters = 6
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                _ = F.linear(x16, w16)
+            torch.cuda.synchronize(dev)
+            t16_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                _ = F.linear(x16.float(), w32).half()
+            torch.cuda.synchronize(dev)
+            t32_ms = (time.perf_counter() - t0) * 1000.0 / iters
+
+            del x16, w16, w32
+    except torch.cuda.OutOfMemoryError:
+        _GEMM_DTYPE_CACHE[dev_idx] = torch.float16
+        return torch.float16, 0.0, 0.0
+
+    fp16_tflops = flops / max(t16_ms * 1e-3, 1e-9) / 1e12
+    fp32_tflops = flops / max(t32_ms * 1e-3, 1e-9) / 1e12
+    dt = select_gemm_dtype_from_timings(t16_ms, t32_ms)
+    res = (dt, fp16_tflops, fp32_tflops)
+    _GEMM_DTYPE_CACHE[dev_idx] = dt
+    _GEMM_PROBE_STATS[dev_idx] = res
+
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        tmp = cpath.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "schema": _GEMM_PROBE_SCHEMA,
+                    "fingerprint": fp,
+                    "preferred_dtype": "float32" if dt == torch.float32 else "float16",
+                    "fp16_tflops": round(fp16_tflops, 4),
+                    "fp32_tflops": round(fp32_tflops, 4),
+                    "t_fp16_ms": round(t16_ms, 4),
+                    "t_fp32_ms": round(t32_ms, 4),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cpath)
+    except OSError:
+        pass
+    return res
+
+
+def resolve_gemm_compute_dtype(device: torch.device) -> torch.dtype:
+    """Fast O(1) lookup for preferred prefill GEMM dtype on this CUDA device."""
+    env_dt = _parse_gemm_dtype_env()
+    if env_dt is not None:
+        return env_dt
+    if device.type != "cuda":
+        return torch.float16
+    dev_idx = device.index if device.index is not None else 0
+    cached = _GEMM_DTYPE_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    dt, _, _ = probe_gemm_compute_dtype(dev_idx)
+    return dt
+
+
 def nf4_linear_dequant(
     x: torch.Tensor,
     qweight: torch.Tensor,
@@ -581,18 +929,40 @@ def nf4_linear_dequant(
     group_size: int,
     scratch_holder: List[Optional[torch.Tensor]],
 ) -> torch.Tensor:
-    """Prefill / batch path: dequant into single shared FP16 scratch buffer + cuBLAS."""
+    """Prefill / batch path: dequant into single shared scratch buffer + cuBLAS.
+
+    Automatically uses direct NF4->FP32 dequant + FP32 GEMM on GPUs/stacks where
+    empirical probing shows FP32 decisively outperforms FP16 (e.g. non-Tensor-Core
+    Turing/Pascal or cuBLAS FP16 fallback), while staying zero-overhead FP16 on
+    Tensor Core GPUs. Gracefully falls back to FP16 if FP32 scratch allocation OOMs.
+    """
     out_f, k_bytes = qweight.shape
     in_f = k_bytes * 2
     needed = out_f * in_f
 
+    compute_dtype = torch.float16
+    if x.dtype == torch.float16 and qweight.is_cuda:
+        compute_dtype = resolve_gemm_compute_dtype(qweight.device)
+
     buf = scratch_holder[0]
-    if buf is None or buf.device != qweight.device or buf.numel() < needed:
-        buf = torch.empty((needed,), dtype=torch.float16, device=qweight.device)
-        scratch_holder[0] = buf
+    if buf is None or buf.device != qweight.device or buf.dtype != compute_dtype or buf.numel() < needed:
+        try:
+            scratch_holder[0] = None  # free previous buffer before allocating
+            buf = torch.empty((needed,), dtype=compute_dtype, device=qweight.device)
+            scratch_holder[0] = buf
+        except torch.cuda.OutOfMemoryError:
+            if compute_dtype == torch.float32:
+                compute_dtype = torch.float16
+                buf = torch.empty((needed,), dtype=torch.float16, device=qweight.device)
+                scratch_holder[0] = buf
+            else:
+                raise
 
     w_out = buf[:needed].view(out_f, in_f)
     nf4_dequant_into(qweight, scales, w_out, group_size=group_size)
+    if compute_dtype == torch.float32:
+        bias_f32 = bias.float() if (bias is not None and bias.dtype != torch.float32) else bias
+        return F.linear(x.float(), w_out, bias_f32).to(x.dtype)
     if x.dtype != torch.float16:
         return F.linear(x, w_out.to(x.dtype), bias)
     return F.linear(x, w_out, bias)
@@ -767,3 +1137,141 @@ class ElasticNF4Linear(nn.Module):
             f"in_features={self.in_features}, out_features={self.out_features}, "
             f"bias={self.has_bias}, quant=nf4(g{self.group_size})"
         )
+
+
+def nf4_gate_up_silu(
+    x: torch.Tensor,
+    gate_proj: "ElasticNF4Linear",
+    up_proj: "ElasticNF4Linear",
+    out_buf: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused single-token SwiGLU gate+up projection: silu(gate_proj(x)) * up_proj(x)."""
+    orig_shape = x.shape
+    inter_f, k_bytes = gate_proj.qweight.shape
+    x_1d = x.reshape(-1)
+    if not x_1d.is_contiguous():
+        x_1d = x_1d.contiguous()
+
+    gs = gate_proj.group_size
+    if (
+        gate_proj.qweight.is_cuda
+        and x_1d.dtype == torch.float16
+        and gs == up_proj.group_size
+        and gs in (64, 128)
+        and (k_bytes & 3) == 0
+        and (_EP_NF4_GATE_UP_SILU_F16 is not None or _load_nf4_cuda_kernels())
+    ):
+        y = out_buf if (out_buf is not None and out_buf.numel() == inter_f) else torch.empty(
+            (inter_f,), dtype=torch.float16, device=x_1d.device
+        )
+        rc = _EP_NF4_GATE_UP_SILU_F16(
+            x_1d.data_ptr(),
+            gate_proj.qweight.data_ptr(),
+            gate_proj.scales.data_ptr(),
+            gate_proj.bias.data_ptr() if gate_proj.bias is not None else 0,
+            up_proj.qweight.data_ptr(),
+            up_proj.scales.data_ptr(),
+            up_proj.bias.data_ptr() if up_proj.bias is not None else 0,
+            y.data_ptr(),
+            inter_f,
+            k_bytes,
+            gs,
+            _current_cuda_stream_ptr(x_1d.device),
+        )
+        if rc == 0:
+            return y.view(*orig_shape[:-1], inter_f)
+
+    return F.silu(gate_proj(x)) * up_proj(x)
+
+
+class ElasticNF4SwiGLUMLP(nn.Module):
+    """Drop-in wrapper around a SiLU MLP whose gate/up/down are ElasticNF4Linear.
+
+    Preserves .gate_proj/.up_proj/.down_proj/.act_fn attributes and fuses M==1 decode
+    into 2 native CUDA launches (ep_nf4_gate_up_silu_f16 + ep_nf4_gemv_f16).
+    """
+
+    def __init__(self, orig_mlp: nn.Module, mid_holder: List[Optional[torch.Tensor]]):
+        super().__init__()
+        self.gate_proj: ElasticNF4Linear = orig_mlp.gate_proj
+        self.up_proj: ElasticNF4Linear = orig_mlp.up_proj
+        self.down_proj: ElasticNF4Linear = orig_mlp.down_proj
+        self.act_fn = orig_mlp.act_fn
+        self._in_features = int(self.gate_proj.in_features)
+        self._inter_features = int(self.gate_proj.out_features)
+        self._mid_holder = mid_holder
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.numel() == self._in_features:
+            mid = self._mid_holder[0]
+            if mid is None or mid.device != x.device or mid.numel() != self._inter_features:
+                mid = torch.empty((self._inter_features,), dtype=x.dtype, device=x.device)
+                self._mid_holder[0] = mid
+            act = nf4_gate_up_silu(x, self.gate_proj, self.up_proj, out_buf=mid)
+            return self.down_proj(act)
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+
+def nf4_moe_fused_swiglu_host(
+    x: torch.Tensor,
+    slot_ids: List[int],
+    slot_wts: List[float],
+    buf_u8: torch.Tensor,
+    num_slots: int,
+    hidden_dim: int,
+    inter_dim: int,
+    group_size: int,
+    gu_sc_off_b: int,
+    dn_qw_off_b: int,
+    dn_sc_off_b: int,
+    mid_holder: List[Optional[torch.Tensor]],
+    out: torch.Tensor,
+    accum: bool = False,
+) -> bool:
+    """Native CUDA 2-kernel Routed NF4 MoE SwiGLU using host-side slot IDs (zero H2D staging)."""
+    count = len(slot_ids)
+    if count <= 0 or count > 16:
+        return False
+    if (
+        not buf_u8.is_cuda
+        or x.dtype != torch.float16
+        or out.dtype != torch.float16
+        or group_size not in (64, 128)
+        or not (_EP_NF4_MOE_FUSED_HOST_F16 is not None or _load_nf4_cuda_kernels())
+    ):
+        return False
+
+    x_1d = x.reshape(-1)
+    if not x_1d.is_contiguous():
+        x_1d = x_1d.contiguous()
+
+    needed_mid = count * inter_dim
+    mid = mid_holder[0]
+    if mid is None or mid.device != buf_u8.device or mid.dtype != torch.float16 or mid.numel() < needed_mid:
+        mid = torch.empty((max(needed_mid, 8 * inter_dim),), dtype=torch.float16, device=buf_u8.device)
+        mid_holder[0] = mid
+
+    for i in range(count):
+        _HOST_IDS_ARR[i] = int(slot_ids[i])
+        _HOST_WTS_ARR[i] = float(slot_wts[i])
+
+    rc = _EP_NF4_MOE_FUSED_HOST_F16(
+        x_1d.data_ptr(),
+        ctypes.addressof(_HOST_IDS_ARR),
+        ctypes.addressof(_HOST_WTS_ARR),
+        count,
+        buf_u8.data_ptr(),
+        mid.data_ptr(),
+        out.data_ptr(),
+        int(num_slots),
+        int(hidden_dim),
+        int(inter_dim),
+        int(group_size),
+        int(buf_u8.stride(0)),
+        int(gu_sc_off_b),
+        int(dn_qw_off_b),
+        int(dn_sc_off_b),
+        1 if accum else 0,
+        _current_cuda_stream_ptr(buf_u8.device),
+    )
+    return rc == 0

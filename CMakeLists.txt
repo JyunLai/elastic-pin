@@ -8,6 +8,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(ELASTICPIN_BUILD_TESTS "Build CUDA unit tests" ON)
 option(ELASTICPIN_BUILD_BENCHMARKS "Build Milestone 1/2 CUDA benchmarks" ON)
 option(ELASTICPIN_BUILD_DEMOS "Build Milestone 3 multi-model cuBLAS demo" ON)
+option(ELASTICPIN_BUILD_KERNELS "Build native CUDA NF4 kernels shared library" ON)
 
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
@@ -45,7 +46,7 @@ target_link_libraries(elasticpin_shared PUBLIC CUDA::cudart Threads::Threads)
 target_compile_options(elasticpin_shared PRIVATE -O3 -Wall -Wextra)
 
 # Enable CUDA compiler only when building .cu tests/benchmarks/demos
-if(ELASTICPIN_BUILD_TESTS OR ELASTICPIN_BUILD_BENCHMARKS OR ELASTICPIN_BUILD_DEMOS)
+if(ELASTICPIN_BUILD_TESTS OR ELASTICPIN_BUILD_BENCHMARKS OR ELASTICPIN_BUILD_DEMOS OR ELASTICPIN_BUILD_KERNELS)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "Target CUDA architectures")
   endif()
@@ -87,6 +88,26 @@ if(ELASTICPIN_BUILD_DEMOS)
   )
 endif()
 
+
+if(ELASTICPIN_BUILD_KERNELS)
+  add_library(elasticpin_kernels SHARED
+      src/nf4_kernels.cu
+      src/kv_kernels.cu
+  )
+  set_target_properties(elasticpin_kernels PROPERTIES
+      OUTPUT_NAME elasticpin_kernels
+      BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}"
+      INSTALL_RPATH "$ORIGIN:${CUDAToolkit_LIBRARY_DIR}"
+  )
+  target_include_directories(elasticpin_kernels PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>$<INSTALL_INTERFACE:include>
+  )
+  target_link_libraries(elasticpin_kernels PUBLIC CUDA::cudart)
+  target_compile_options(elasticpin_kernels PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+  )
+endif()
+
 include(GNUInstallDirs)
 install(TARGETS elasticpin elasticpin_shared
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -99,3 +120,13 @@ install(TARGETS elasticpin_shared
     LIBRARY DESTINATION elastic_pin/_lib
     COMPONENT elastic_pin_runtime
 )
+
+if(ELASTICPIN_BUILD_KERNELS)
+  install(TARGETS elasticpin_kernels
+      LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  )
+  install(TARGETS elasticpin_kernels
+      LIBRARY DESTINATION elastic_pin/_lib
+      COMPONENT elastic_pin_runtime
+  )
+endif()

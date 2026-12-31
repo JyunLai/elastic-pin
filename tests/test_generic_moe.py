@@ -681,3 +681,150 @@ def test_qwen2_moe_shared_expert_dma_overlap_parity(tmp_path: Path):
             assert (l_dec_on - l_dec_off).abs().max().item() < 5e-3
     finally:
         cache.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_qwen2_moe_quant_non_experts_modes_and_cache(tmp_path: Path):
+    """Verify quant_non_experts=('shared', 'shared_attn') binds ElasticNF4Linear,
+    preserves FP16 gates/lm_head/embeddings, keeps overlap parity, and reloads .epnonexp cache.
+    """
+    from safetensors import torch as st_torch
+    from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
+    from elastic_pin.moe import load_elastic_moe
+    from elastic_pin.quant4 import ElasticNF4Linear
+
+    cfg = Qwen2MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        decoder_sparse_step=1,
+        norm_topk_prob=True,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(404)
+    ref = Qwen2MoeForCausalLM(cfg).eval()
+    with torch.no_grad():
+        for name, param in ref.named_parameters():
+            if param.ndim >= 2:
+                param.uniform_(-0.08, 0.08)
+            elif "norm" in name:
+                param.fill_(1.0)
+            else:
+                param.uniform_(-0.02, 0.02)
+
+    ckpt_dir = tmp_path / "qwen2_moe_ne_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    sd_out = {k: v.detach().to(device="cpu", dtype=torch.float16).contiguous() for k, v in ref.state_dict().items()}
+    st_torch.save_file(sd_out, str(ckpt_dir / "model.safetensors"))
+
+    cache_dir = tmp_path / "ep_cache"
+    x_ids = torch.tensor([[1, 5, 11, 23]], device="cuda:0", dtype=torch.long)
+
+    # Reference FP16 non-experts
+    m_fp16, c_fp16 = load_elastic_moe(
+        ckpt_dir,
+        quant="nf4",
+        group_size=64,
+        quant_non_experts="none",
+        num_vram_slots=8,
+        cache_dir=cache_dir,
+        auto_calibrate=False,
+        enable_cpu_fallback=False,
+    )
+    try:
+        with torch.no_grad():
+            logits_ref = m_fp16(input_ids=x_ids, use_cache=False).logits.float()
+    finally:
+        c_fp16.close()
+
+    # Mode 1: shared only
+    m_sh, c_sh = load_elastic_moe(
+        ckpt_dir,
+        quant="nf4",
+        group_size=64,
+        quant_non_experts="shared",
+        num_vram_slots=8,
+        cache_dir=cache_dir,
+        auto_calibrate=False,
+        enable_cpu_fallback=False,
+    )
+    try:
+        mlp0 = m_sh.model.layers[0].mlp
+        attn0 = m_sh.model.layers[0].self_attn
+        assert isinstance(mlp0.shared_expert.gate_proj, ElasticNF4Linear)
+        assert isinstance(mlp0.shared_expert.up_proj, ElasticNF4Linear)
+        assert isinstance(mlp0.shared_expert.down_proj, ElasticNF4Linear)
+        assert not isinstance(mlp0.shared_expert_gate, ElasticNF4Linear)
+        assert not isinstance(mlp0.gate, ElasticNF4Linear)
+        assert not isinstance(attn0.q_proj, ElasticNF4Linear)
+        assert not isinstance(m_sh.lm_head, ElasticNF4Linear)
+    finally:
+        c_sh.close()
+
+    # Mode 2: shared_attn (cold quantize -> writes .epnonexp.safetensors)
+    m_sa, c_sa = load_elastic_moe(
+        ckpt_dir,
+        quant="nf4",
+        group_size=64,
+        quant_non_experts="shared_attn",
+        num_vram_slots=8,
+        cache_dir=cache_dir,
+        auto_calibrate=False,
+        enable_cpu_fallback=False,
+    )
+    try:
+        mlp0 = m_sa.model.layers[0].mlp
+        attn0 = m_sa.model.layers[0].self_attn
+        assert isinstance(mlp0.shared_expert.gate_proj, ElasticNF4Linear)
+        assert isinstance(attn0.q_proj, ElasticNF4Linear)
+        assert isinstance(attn0.k_proj, ElasticNF4Linear)
+        assert isinstance(attn0.v_proj, ElasticNF4Linear)
+        assert isinstance(attn0.o_proj, ElasticNF4Linear)
+        assert attn0.q_proj.bias is not None
+        assert not isinstance(mlp0.shared_expert_gate, ElasticNF4Linear)
+        assert not isinstance(m_sa.lm_head, ElasticNF4Linear)
+
+        # Verify prefill (M>1) + decode (M=1) + Overlap OFF/ON bit-exact parity
+        t1 = torch.tensor([[7]], device="cuda:0", dtype=torch.long)
+        with torch.no_grad():
+            logits_sa_prefill = m_sa(input_ids=x_ids, use_cache=False).logits.float()
+            c_sa._enable_shared_expert_overlap = False
+            l_off = m_sa(input_ids=t1, use_cache=False).logits.float()
+            c_sa._enable_shared_expert_overlap = True
+            l_on = m_sa(input_ids=t1, use_cache=False).logits.float()
+        cos = torch.nn.functional.cosine_similarity(
+            logits_ref.reshape(-1), logits_sa_prefill.reshape(-1), dim=0
+        ).item()
+        assert cos > 0.98, f"Expected high cosine similarity vs FP16 non-experts, got {cos}"
+        assert (l_off - l_on).abs().max().item() == 0.0
+    finally:
+        c_sa.close()
+
+    # Verify .epnonexp cache file created & warm reload matches identically
+    ne_files = list(cache_dir.glob("*_nonexp_shared_attn_*.epnonexp.safetensors"))
+    assert len(ne_files) == 1
+
+    m_sa2, c_sa2 = load_elastic_moe(
+        ckpt_dir,
+        quant="nf4",
+        group_size=64,
+        quant_non_experts="shared_attn",
+        num_vram_slots=8,
+        cache_dir=cache_dir,
+        auto_calibrate=False,
+        enable_cpu_fallback=False,
+    )
+    try:
+        with torch.no_grad():
+            logits_sa2 = m_sa2(input_ids=x_ids, use_cache=False).logits.float()
+        assert (logits_sa_prefill - logits_sa2).abs().max().item() == 0.0
+    finally:
+        c_sa2.close()

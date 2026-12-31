@@ -1,0 +1,10 @@
+section,label,prompt_tokens,chunk_size,mode,resident_layers,ttft_s,prefill_tok_s,decode_tok_s,peak_vram_mb,pass
+4k_prefill_ablation,4K_cs512,4096,512,legacy_fp16,0,43.35,94.49,,5050.7,True
+4k_prefill_ablation,4K_cs512,4096,512,auto_probed,0,13.495,303.51,,5094.9,True
+4k_prefill_ablation,4K_cs1024,4096,1024,legacy_fp16,0,38.723,105.78,,5088.5,True
+4k_prefill_ablation,4K_cs1024,4096,1024,auto_probed,0,10.842,377.8,,5134.7,True
+4k_prefill_ablation,4K_cs2048,4096,2048,legacy_fp16,0,36.014,113.73,,5159.0,True
+4k_prefill_ablation,4K_cs2048,4096,2048,auto_probed,0,9.34,438.56,,5216.1,True
+niah_e2e,4K,3929,1024,auto_probed_int8_kv,24,10.7,367.05,23.57,5472.7,True
+niah_e2e,16K,15746,1024,auto_probed_int8_kv,3,60.31,261.08,6.97,5531.8,True
+niah_e2e,32K,30761,512,auto_probed_int8_kv,0,180.33,170.58,3.56,5543.1,True

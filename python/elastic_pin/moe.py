@@ -6,6 +6,7 @@ import concurrent.futures
 import ctypes
 import glob
 import hashlib
+import heapq
 import json
 import time
 import os
@@ -22,6 +23,10 @@ from ._native import ElasticPinPool, PoolStats, detect_hardware
 from .calibrate import HardwareCalibration, MoEAutoPolicy, calibrate_hardware
 from .dispatch import detect_arch_profile
 from .quant4 import (
+    ElasticNF4Linear,
+    ElasticNF4SwiGLUMLP,
+    has_native_nf4_cuda_kernels,
+    nf4_moe_fused_swiglu_host,
     HAS_TRITON as HAS_NF4_TRITON,
     dequantize_nf4_ref,
     nf4_gemv,
@@ -848,6 +853,9 @@ class MoEExpertSlabCache:
         self._scratch_cursor = 0
         self._lfu_freq: Dict[Tuple[int, int], int] = {}
         self._lfu_seq: Dict[Tuple[int, int], int] = {}
+        self._victim_heap: List[Tuple[int, int, Tuple[int, int]]] = []
+        self._d2h_idx_pin: Optional[torch.Tensor] = None
+        self._d2h_wt_pin: Optional[torch.Tensor] = None
         self._access_seq = 0
         self._decay_counter = 0
 
@@ -884,6 +892,56 @@ class MoEExpertSlabCache:
         self._stat_total_calls = 0
         self._closed = False
 
+    def _rebuild_victim_heap(self) -> None:
+        use_lru = self.eviction_policy == "lru"
+        lfu_f = self._lfu_freq
+        lfu_s = self._lfu_seq
+        if use_lru:
+            heap = [(0, lfu_s.get(k, 0), k) for k in self._key_to_slot]
+        else:
+            heap = [(lfu_f.get(k, 0), lfu_s.get(k, 0), k) for k in self._key_to_slot]
+        heapq.heapify(heap)
+        self._victim_heap = heap
+
+    def _admit_slot_key(self, key: Tuple[int, int], slot_id: int) -> None:
+        self._key_to_slot[key] = slot_id
+        rf = 0 if self.eviction_policy == "lru" else self._lfu_freq.get(key, 0)
+        heapq.heappush(self._victim_heap, (rf, self._lfu_seq.get(key, 0), key))
+
+    def _pop_best_victim(self, protected_keys: set) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+        """O(log S) exact victim selection via lazy min-heap (ranks only increase between decays)."""
+        k2s = self._key_to_slot
+        if not k2s:
+            return None, None
+        heap = self._victim_heap
+        if len(heap) > 4 * max(len(k2s), 64):
+            self._rebuild_victim_heap()
+            heap = self._victim_heap
+        use_lru = self.eviction_policy == "lru"
+        lfu_f = self._lfu_freq
+        lfu_s = self._lfu_seq
+        skipped = []
+        victim_key = None
+        victim_rank = None
+        while heap:
+            rf, rs, k = heapq.heappop(heap)
+            if k not in k2s:
+                continue
+            cur_f = 0 if use_lru else lfu_f.get(k, 0)
+            cur_s = lfu_s.get(k, 0)
+            if rf != cur_f or rs != cur_s:
+                heapq.heappush(heap, (cur_f, cur_s, k))
+                continue
+            if k in protected_keys:
+                skipped.append((cur_f, cur_s, k))
+                continue
+            victim_key = k
+            victim_rank = (cur_f, cur_s)
+            break
+        for item in skipped:
+            heapq.heappush(heap, item)
+        return victim_key, victim_rank
+
     def _touch_lfu(self, key: Tuple[int, int], weight: int = 1) -> None:
         self._access_seq += 1
         self._lfu_freq[key] = self._lfu_freq.get(key, 0) + weight
@@ -897,39 +955,38 @@ class MoEExpertSlabCache:
                     del self._lfu_freq[k]
                 else:
                     self._lfu_freq[k] = nv
+            if self._key_to_slot and self.eviction_policy != "lru":
+                self._rebuild_victim_heap()
 
-    def _next_scratch_slot(self) -> Optional[_VramSlot]:
-        if not self._scratch_slots:
+    def _next_scratch_slot(self, used_scratch_ids: Optional[set] = None) -> Optional[_VramSlot]:
+        n = len(self._scratch_slots)
+        if n == 0:
             return None
-        slot = self._scratch_slots[self._scratch_cursor % len(self._scratch_slots)]
-        self._scratch_cursor += 1
-        return slot
+        for _ in range(n):
+            slot = self._scratch_slots[self._scratch_cursor % n]
+            self._scratch_cursor += 1
+            if used_scratch_ids is None or slot.slot_id not in used_scratch_ids:
+                return slot
+        return None
 
     def _alloc_or_evict_slot(
         self,
         protected_keys: set,
         incoming_key: Optional[Tuple[int, int]] = None,
         allow_scratch: bool = True,
+        used_scratch_ids: Optional[set] = None,
     ) -> Tuple[Optional[_VramSlot], bool]:
         """Return (slot, should_admit_to_cache). Uses scratch slot when incoming freq < victim freq."""
         if self._free_slots:
             sid = self._free_slots.pop()
             return self._slots[sid], True
 
-        victim_key = None
-        victim_rank = None
         use_lru = self.eviction_policy == "lru"
-        for k in self._key_to_slot:
-            if k in protected_keys:
-                continue
-            rank = (0, self._lfu_seq.get(k, 0)) if use_lru else (self._lfu_freq.get(k, 0), self._lfu_seq.get(k, 0))
-            if victim_rank is None or rank < victim_rank:
-                victim_rank = rank
-                victim_key = k
+        victim_key, victim_rank = self._pop_best_victim(protected_keys)
 
         if victim_key is None:
             if allow_scratch:
-                sc = self._next_scratch_slot()
+                sc = self._next_scratch_slot(used_scratch_ids)
                 if sc is not None:
                     return sc, False
             return None, False
@@ -939,7 +996,9 @@ class MoEExpertSlabCache:
             inc_freq = self._lfu_freq.get(incoming_key, 1)
             vic_freq = victim_rank[0]
             if inc_freq < vic_freq:
-                return self._next_scratch_slot(), False
+                heapq.heappush(self._victim_heap, (victim_rank[0], victim_rank[1], victim_key))
+                sc = self._next_scratch_slot(used_scratch_ids)
+                return sc, False
 
         sid = self._key_to_slot.pop(victim_key)
         slot = self._slots[sid]
@@ -1183,7 +1242,7 @@ class MoEExpertSlabCache:
                         off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr
                     )
                     slot.expert_key = key
-                    self._key_to_slot[key] = sid
+                    self._admit_slot_key(key, sid)
                     loaded += 1
                 if sid != layer_idx * n_exp + expert_idx:
                     contiguous = False
@@ -1255,14 +1314,11 @@ class MoEExpertSlabCache:
         """Minimum LFU frequency among evictable Tier-1 residents (None if free slots exist or LRU)."""
         if self.eviction_policy == "lru" or not self._scratch_slots or self._free_slots:
             return None
-        min_f: Optional[int] = None
-        for k in self._key_to_slot:
-            if k in protected_keys:
-                continue
-            f = self._lfu_freq.get(k, 0)
-            if min_f is None or f < min_f:
-                min_f = f
-        return min_f
+        vk, vr = self._pop_best_victim(protected_keys)
+        if vk is None:
+            return None
+        heapq.heappush(self._victim_heap, (vr[0], vr[1], vk))
+        return vr[0]
 
     def _solve_layer_coexec_count(
         self,
@@ -1459,7 +1515,7 @@ class MoEExpertSlabCache:
             self._enable_fused_3tier
             and self.quant_mode == "nf4"
             and self._vram_f16_view is not None
-            and HAS_NF4_TRITON
+            and (HAS_NF4_TRITON or has_native_nf4_cuda_kernels())
             and hidden_states.is_cuda
             and _is_silu_fn(act_fn)
             and ((self.group_size // 2) & ((self.group_size // 2) - 1)) == 0
@@ -1485,9 +1541,25 @@ class MoEExpertSlabCache:
         final_hidden_states = torch.empty_like(hidden_states) if can_fuse_3tier else torch.zeros_like(hidden_states)
         compute_stream = torch.cuda.current_stream(self.device)
 
-        # Tiny D2H: 8 ints + 8 floats (~96 bytes total)
-        idx_list = top_k_index[0].detach().to("cpu", non_blocking=False).tolist()
-        wt_list = top_k_weights[0].detach().to(device="cpu", dtype=torch.float32, non_blocking=False).tolist()
+        # Coalesced tiny pinned D2H: single sync, zero GPU cast/alloc
+        tk_idx = top_k_index[0].detach()
+        tk_wt = top_k_weights[0].detach()
+        if (
+            self._d2h_idx_pin is None
+            or self._d2h_idx_pin.shape != tk_idx.shape
+            or self._d2h_idx_pin.dtype != tk_idx.dtype
+        ):
+            self._d2h_idx_pin = torch.empty(tk_idx.shape, dtype=tk_idx.dtype, pin_memory=True)
+        if (
+            self._d2h_wt_pin is None
+            or self._d2h_wt_pin.shape != tk_wt.shape
+            or self._d2h_wt_pin.dtype != tk_wt.dtype
+        ):
+            self._d2h_wt_pin = torch.empty(tk_wt.shape, dtype=tk_wt.dtype, pin_memory=True)
+        self._d2h_idx_pin.copy_(tk_idx, non_blocking=True)
+        self._d2h_wt_pin.copy_(tk_wt, non_blocking=False)
+        idx_list = self._d2h_idx_pin.tolist()
+        wt_list = self._d2h_wt_pin.tolist()
 
         active: List[Tuple[int, float]] = []
         seen = {}
@@ -1527,6 +1599,7 @@ class MoEExpertSlabCache:
         tier2_dma_ready: List[Tuple[int, float, _VramSlot]] = []
         tier3_cpu_jobs: List[Tuple[int, float]] = []
         deferred_blocking: List[Tuple[int, float]] = []
+        used_scratch_ids: set = set()
         deferred_prepin: List[int] = []
 
         raw_nbytes = self.manifest.raw_expert_bytes
@@ -1556,7 +1629,9 @@ class MoEExpertSlabCache:
             for eidx, wv in admit_misses:
                 key = (layer_idx, eidx)
                 off = self.manifest.expert_offset(layer_idx, eidx)
-                slot, admit = self._alloc_or_evict_slot(protected_keys, incoming_key=key, allow_scratch=True)
+                slot, admit = self._alloc_or_evict_slot(
+                    protected_keys, incoming_key=key, allow_scratch=True, used_scratch_ids=used_scratch_ids
+                )
                 if slot is None:
                     if self._lfu_freq.get(key, 0) >= self.prepin_min_freq:
                         deferred_prepin.append(off)
@@ -1571,8 +1646,10 @@ class MoEExpertSlabCache:
                     slot.ready_event.record(self.h2d_stream)
                     if admit:
                         slot.expert_key = key
-                        self._key_to_slot[key] = slot.slot_id
+                        self._admit_slot_key(key, slot.slot_id)
                         protected_keys.add(key)
+                    else:
+                        used_scratch_ids.add(slot.slot_id)
                     tier2_dma_ready.append((eidx, wv, slot))
                     self._stat_tier2_fast_hits += 1
                 else:
@@ -1601,7 +1678,9 @@ class MoEExpertSlabCache:
                         deferred_prepin.append(off)
                     continue
 
-                slot, admit = self._alloc_or_evict_slot(protected_keys, incoming_key=key, allow_scratch=True)
+                slot, admit = self._alloc_or_evict_slot(
+                    protected_keys, incoming_key=key, allow_scratch=True, used_scratch_ids=used_scratch_ids
+                )
                 if slot is None:
                     if self._lfu_freq.get(key, 0) >= self.prepin_min_freq:
                         deferred_prepin.append(off)
@@ -1616,8 +1695,10 @@ class MoEExpertSlabCache:
                     slot.ready_event.record(self.h2d_stream)
                     if admit:
                         slot.expert_key = key
-                        self._key_to_slot[key] = slot.slot_id
+                        self._admit_slot_key(key, slot.slot_id)
                         protected_keys.add(key)
+                    else:
+                        used_scratch_ids.add(slot.slot_id)
                     tier2_dma_ready.append((eidx, wv, slot))
                     self._stat_tier2_fast_hits += 1
                 else:
@@ -1632,7 +1713,9 @@ class MoEExpertSlabCache:
             for eidx, wv in misses:
                 key = (layer_idx, eidx)
                 off = self.manifest.expert_offset(layer_idx, eidx)
-                slot, admit = self._alloc_or_evict_slot(protected_keys, incoming_key=key, allow_scratch=True)
+                slot, admit = self._alloc_or_evict_slot(
+                    protected_keys, incoming_key=key, allow_scratch=True, used_scratch_ids=used_scratch_ids
+                )
                 if slot is None:
                     deferred_blocking.append((eidx, wv))
                     continue
@@ -1651,8 +1734,10 @@ class MoEExpertSlabCache:
                 slot.ready_event.record(self.h2d_stream)
                 if admit:
                     slot.expert_key = key
-                    self._key_to_slot[key] = slot.slot_id
+                    self._admit_slot_key(key, slot.slot_id)
                     protected_keys.add(key)
+                else:
+                    used_scratch_ids.add(slot.slot_id)
                 tier2_dma_ready.append((eidx, wv, slot))
 
         # Launch Tier-3 CPU batch asynchronously BEFORE GPU kernels (overlaps with Tier-1 & Tier-2!)
@@ -1733,8 +1818,8 @@ class MoEExpertSlabCache:
 
             # Phase 1: launch all Tier-1 hits in 2 kernels (overlaps with Tier-2 H2D DMA & Tier-3 CPU)
             if tier1_hits:
-                s_idx, s_wt = self._stage_slot_pair(0, tier1_hits)
                 if can_fuse_awq_3tier:
+                    s_idx, s_wt = self._stage_slot_pair(0, tier1_hits)
                     awq_moe_fused_swiglu(
                         hidden_states,
                         s_idx,
@@ -1746,16 +1831,34 @@ class MoEExpertSlabCache:
                         **awq_common,
                     )
                 else:
-                    nf4_moe_fused_swiglu(
+                    ran_cuda = nf4_moe_fused_swiglu_host(
                         hidden_states,
-                        s_idx,
-                        s_wt,
+                        [slot.slot_id for _, _, slot in tier1_hits],
+                        [wv for _, wv, _ in tier1_hits],
                         self._vram_buffer,
-                        self._vram_f16_view,
+                        num_slots=self.num_vram_slots,
+                        hidden_dim=self.manifest.hidden_dim,
+                        inter_dim=self.manifest.intermediate_dim,
+                        group_size=self.group_size,
+                        gu_sc_off_b=gu_nb,
+                        dn_qw_off_b=gu_nb + gu_s_nb,
+                        dn_sc_off_b=gu_nb + gu_s_nb + dn_nb,
+                        mid_holder=self._fused_mid_holder,
                         out=fused_out,
                         accum=False,
-                        **nf4_common,
                     )
+                    if not ran_cuda:
+                        s_idx, s_wt = self._stage_slot_pair(0, tier1_hits)
+                        nf4_moe_fused_swiglu(
+                            hidden_states,
+                            s_idx,
+                            s_wt,
+                            self._vram_buffer,
+                            self._vram_f16_view,
+                            out=fused_out,
+                            accum=False,
+                            **nf4_common,
+                        )
                 for _, _, slot in tier1_hits:
                     slot.last_use_event.record(compute_stream)
                 out_initialized = True
@@ -1769,8 +1872,8 @@ class MoEExpertSlabCache:
             if tier2_dma_ready:
                 for _, _, slot in tier2_dma_ready:
                     compute_stream.wait_event(slot.ready_event)
-                s_idx, s_wt = self._stage_slot_pair(1, tier2_dma_ready)
                 if can_fuse_awq_3tier:
+                    s_idx, s_wt = self._stage_slot_pair(1, tier2_dma_ready)
                     awq_moe_fused_swiglu(
                         hidden_states,
                         s_idx,
@@ -1782,16 +1885,34 @@ class MoEExpertSlabCache:
                         **awq_common,
                     )
                 else:
-                    nf4_moe_fused_swiglu(
+                    ran_cuda = nf4_moe_fused_swiglu_host(
                         hidden_states,
-                        s_idx,
-                        s_wt,
+                        [slot.slot_id for _, _, slot in tier2_dma_ready],
+                        [wv for _, wv, _ in tier2_dma_ready],
                         self._vram_buffer,
-                        self._vram_f16_view,
+                        num_slots=self.num_vram_slots,
+                        hidden_dim=self.manifest.hidden_dim,
+                        inter_dim=self.manifest.intermediate_dim,
+                        group_size=self.group_size,
+                        gu_sc_off_b=gu_nb,
+                        dn_qw_off_b=gu_nb + gu_s_nb,
+                        dn_sc_off_b=gu_nb + gu_s_nb + dn_nb,
+                        mid_holder=self._fused_mid_holder,
                         out=fused_out,
                         accum=out_initialized,
-                        **nf4_common,
                     )
+                    if not ran_cuda:
+                        s_idx, s_wt = self._stage_slot_pair(1, tier2_dma_ready)
+                        nf4_moe_fused_swiglu(
+                            hidden_states,
+                            s_idx,
+                            s_wt,
+                            self._vram_buffer,
+                            self._vram_f16_view,
+                            out=fused_out,
+                            accum=out_initialized,
+                            **nf4_common,
+                        )
                 for _, _, slot in tier2_dma_ready:
                     slot.last_use_event.record(compute_stream)
                 out_initialized = True
@@ -1842,7 +1963,7 @@ class MoEExpertSlabCache:
                 slot.ready_event.record(self.h2d_stream)
                 if admit:
                     slot.expert_key = key
-                    self._key_to_slot[key] = slot.slot_id
+                    self._admit_slot_key(key, slot.slot_id)
                 compute_stream.wait_event(slot.ready_event)
                 out = self._compute_expert_gpu(hidden_states, slot, act_fn)
                 slot.last_use_event.record(compute_stream)
@@ -1949,6 +2070,7 @@ class MoEExpertSlabCache:
         tier2_dma_ready: List[Tuple[int, _VramSlot]] = []
         tier3_cpu_jobs: List[int] = []
         deferred_blocking: List[int] = []
+        used_scratch_ids: set = set()
 
         raw_nbytes = self.manifest.raw_expert_bytes
         h2d_ptr = self.pool.h2d_stream_ptr
@@ -1956,7 +2078,9 @@ class MoEExpertSlabCache:
         for eidx in misses:
             key = (layer_idx, eidx)
             off = self.manifest.expert_offset(layer_idx, eidx)
-            slot, admit = self._alloc_or_evict_slot(protected_keys, incoming_key=key, allow_scratch=True)
+            slot, admit = self._alloc_or_evict_slot(
+                protected_keys, incoming_key=key, allow_scratch=True, used_scratch_ids=used_scratch_ids
+            )
 
             if slot is None:
                 if use_nonblocking_cpu:
@@ -1981,8 +2105,10 @@ class MoEExpertSlabCache:
                     slot.ready_event.record(self.h2d_stream)
                     if admit:
                         slot.expert_key = key
-                        self._key_to_slot[key] = slot.slot_id
+                        self._admit_slot_key(key, slot.slot_id)
                         protected_keys.add(key)
+                    else:
+                        used_scratch_ids.add(slot.slot_id)
                     tier2_dma_ready.append((eidx, slot))
                     self._stat_tier2_fast_hits += 1
                 else:
@@ -2004,8 +2130,10 @@ class MoEExpertSlabCache:
                 slot.ready_event.record(self.h2d_stream)
                 if admit:
                     slot.expert_key = key
-                    self._key_to_slot[key] = slot.slot_id
+                    self._admit_slot_key(key, slot.slot_id)
                     protected_keys.add(key)
+                else:
+                    used_scratch_ids.add(slot.slot_id)
                 tier2_dma_ready.append((eidx, slot))
 
         cpu_futures: List[Tuple[int, List[int], List[int], concurrent.futures.Future]] = []
@@ -2039,36 +2167,56 @@ class MoEExpertSlabCache:
             final_hidden_states.index_add_(0, tok_t, (out * w).to(final_hidden_states.dtype))
 
         if deferred_blocking:
-            empty_prot: set = set()
-            for eidx in deferred_blocking:
-                key = (layer_idx, eidx)
-                off = self.manifest.expert_offset(layer_idx, eidx)
-                slot, admit = self._alloc_or_evict_slot(empty_prot, incoming_key=key, allow_scratch=True)
-                assert slot is not None
-                self.h2d_stream.wait_event(slot.last_use_event)
-                copied = self.pool.try_copy_to_device_if_pinned(
-                    off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr, prepin_on_miss=False
-                )
-                if copied:
-                    self._stat_tier2_fast_hits += 1
-                else:
-                    self.pool.copy_to_device_async(
-                        off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr
+            # Wave-pipeline across distinct scratch/evicted slots so H2D overlaps compute without aliasing
+            wave_cap = max(1, len(self._scratch_slots))
+            idx_pos = 0
+            while idx_pos < len(deferred_blocking):
+                wave_ready: List[Tuple[int, _VramSlot]] = []
+                wave_prot: set = set()
+                wave_scratch: set = set()
+                while idx_pos < len(deferred_blocking) and len(wave_ready) < wave_cap:
+                    eidx = deferred_blocking[idx_pos]
+                    key = (layer_idx, eidx)
+                    slot, admit = self._alloc_or_evict_slot(
+                        wave_prot, incoming_key=key, allow_scratch=True, used_scratch_ids=wave_scratch
                     )
-                    self._stat_tier2_blocking += 1
-                slot.ready_event.record(self.h2d_stream)
-                if admit:
-                    slot.expert_key = key
-                    self._key_to_slot[key] = slot.slot_id
+                    if slot is None:
+                        if not wave_ready:
+                            slot, admit = self._alloc_or_evict_slot(wave_prot, incoming_key=key, allow_scratch=True)
+                        else:
+                            break
+                    assert slot is not None
+                    idx_pos += 1
+                    off = self.manifest.expert_offset(layer_idx, eidx)
+                    self.h2d_stream.wait_event(slot.last_use_event)
+                    copied = self.pool.try_copy_to_device_if_pinned(
+                        off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr, prepin_on_miss=False
+                    )
+                    if copied:
+                        self._stat_tier2_fast_hits += 1
+                    else:
+                        self.pool.copy_to_device_async(
+                            off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr
+                        )
+                        self._stat_tier2_blocking += 1
+                    slot.ready_event.record(self.h2d_stream)
+                    if admit:
+                        slot.expert_key = key
+                        self._admit_slot_key(key, slot.slot_id)
+                        wave_prot.add(key)
+                    else:
+                        wave_scratch.add(slot.slot_id)
+                    wave_ready.append((eidx, slot))
 
-                tok_list, kpos_list = expert_routes[eidx]
-                tok_t = torch.tensor(tok_list, dtype=torch.long, device=self.device)
-                kpos_t = torch.tensor(kpos_list, dtype=torch.long, device=self.device)
-                compute_stream.wait_event(slot.ready_event)
-                out = self._compute_expert_gpu(hidden_states[tok_t], slot, act_fn)
-                slot.last_use_event.record(compute_stream)
-                w = top_k_weights[tok_t, kpos_t].unsqueeze(-1)
-                final_hidden_states.index_add_(0, tok_t, (out * w).to(final_hidden_states.dtype))
+                for eidx, slot in wave_ready:
+                    tok_list, kpos_list = expert_routes[eidx]
+                    tok_t = torch.tensor(tok_list, dtype=torch.long, device=self.device)
+                    kpos_t = torch.tensor(kpos_list, dtype=torch.long, device=self.device)
+                    compute_stream.wait_event(slot.ready_event)
+                    out = self._compute_expert_gpu(hidden_states[tok_t], slot, act_fn)
+                    slot.last_use_event.record(compute_stream)
+                    w = top_k_weights[tok_t, kpos_t].unsqueeze(-1)
+                    final_hidden_states.index_add_(0, tok_t, (out * w).to(final_hidden_states.dtype))
 
         for eidx, tok_list, kpos_list, fut in cpu_futures:
             out_cpu = fut.result()
@@ -2117,6 +2265,7 @@ class MoEExpertSlabCache:
         self._cpu_views.clear()
         if hasattr(self, "_key_to_slot"):
             self._key_to_slot.clear()
+            self._victim_heap.clear()
         if hasattr(self, "_free_slots"):
             self._free_slots.clear()
         if hasattr(self, "_scratch_slots"):
@@ -2454,6 +2603,34 @@ def load_elastic_olmoe(
     return model, cache
 
 
+
+def _should_quantize_non_expert(mapped_prefix: str, mode: str) -> bool:
+    """Return True if a non-expert Linear module prefix should be NF4-quantized."""
+    if mode == "none":
+        return False
+    segs = mapped_prefix.split(".")
+    leaf = segs[-1]
+    # Always preserve embeddings, LM head, router gates, shared_expert_gate, and norms in FP16/BF16
+    if (
+        "lm_head" in segs
+        or "embed_tokens" in segs
+        or leaf in ("gate", "shared_expert_gate", "router")
+        or "norm" in leaf
+    ):
+        return False
+    in_shared = ("shared_expert" in segs) or ("shared_experts" in segs)
+    if mode == "shared":
+        return in_shared
+    in_attn = "self_attn" in segs
+    if mode == "shared_attn":
+        return in_shared or in_attn
+    if mode == "all":
+        return in_shared or in_attn or ("mlp" in segs)
+    raise ValueError(
+        f"Unsupported quant_non_experts={mode!r}; expected 'none', 'shared', 'shared_attn', 'all', or 'auto'"
+    )
+
+
 def load_elastic_moe(
     model_id_or_dir: str | Path,
     *,
@@ -2461,9 +2638,12 @@ def load_elastic_moe(
     dtype: Optional[torch.dtype] = None,
     quant: str = "auto",
     group_size: Optional[int] = None,
+    quant_non_experts: str = "none",
+    non_expert_group_size: Optional[int] = None,
     slab_align_bytes: int = 4096,
     num_vram_slots: Optional[int] = None,
     vram_budget_mb: Optional[float] = None,
+    kv_reserve_mb: Optional[float] = None,
     preload_if_fits: bool = True,
     warm_tier2_if_fits: bool = True,
     eviction_policy: str = "lfu_decay",
@@ -2571,19 +2751,54 @@ def load_elastic_moe(
         model = AutoModelForCausalLM.from_config(config, dtype=dtype)
     model.eval()
 
-    # 3. Partition non-expert keys into native AWQ linear prefixes vs standard tensors
+    # 3. Partition non-expert keys into native AWQ, optional NF4-quantized, and standard tensors
     non_expert_keys = [k for k in weight_map if not is_expert_weight_key(k, spec)]
     awq_prefixes: set[str] = set()
     for k in non_expert_keys:
         if k.endswith(".qweight"):
             awq_prefixes.add(k[: -len(".qweight")])
 
+    ne_mode = (quant_non_experts or "none").lower()
+    if ne_mode not in ("none", "shared", "shared_attn", "all", "auto"):
+        raise ValueError(
+            f"Unsupported quant_non_experts={quant_non_experts!r}; "
+            "expected 'none', 'shared', 'shared_attn', 'all', or 'auto'"
+        )
+    ne_gs = int(non_expert_group_size) if non_expert_group_size is not None else (
+        eff_gs if eff_quant == "nf4" and eff_gs > 0 else 64
+    )
+
+    if ne_mode == "auto":
+        if eff_quant == "awq" or awq_prefixes:
+            ne_mode = "none"
+        else:
+            free_now, total_now = torch.cuda.mem_get_info(dev)
+            reserve_est = min(int(1150 * 1024 * 1024), max(int(512 * 1024 * 1024), int(total_now * 0.10)))
+            routed_total = manifest.num_layers * manifest.num_experts * manifest.raw_expert_bytes
+            # If routed experts alone exceed available VRAM minus headroom, compress shared+attn to maximize T1 slots
+            ne_mode = "shared_attn" if routed_total > max(0, free_now - reserve_est) else "none"
+
+    nf4_cache_path: Optional[Path] = None
+    nf4_cached_tensors: Dict[str, torch.Tensor] = {}
+    if ne_mode != "none":
+        ne_hash = hashlib.sha256(
+            f"{snap_dir.resolve()}:{mtype_tag}:{ne_mode}:g{ne_gs}:{_dtype_to_str(dtype)}".encode()
+        ).hexdigest()[:12]
+        nf4_cache_path = cdir / f"{mtype_tag}_nonexp_{ne_mode}_g{ne_gs}_{ne_hash}.epnonexp.safetensors"
+        if nf4_cache_path.exists() and not force_repack:
+            with safe_open(str(nf4_cache_path), framework="pt", device=str(dev)) as cf:
+                for ck in cf.keys():
+                    nf4_cached_tensors[ck] = cf.get_tensor(ck).contiguous()
+
     by_shard: Dict[str, List[str]] = {}
     for k in non_expert_keys:
         by_shard.setdefault(weight_map[k], []).append(k)
 
     awq_tensors: Dict[str, Dict[str, torch.Tensor]] = {}
+    nf4_tensors: Dict[str, Dict[str, torch.Tensor]] = {}
     dense_non_expert: Dict[str, torch.Tensor] = {}
+    nf4_to_save: Dict[str, torch.Tensor] = {}
+
     for shard, keys in by_shard.items():
         with safe_open(str(snap_dir / shard), framework="pt", device="cpu") as sf:
             for k in keys:
@@ -2601,13 +2816,55 @@ def load_elastic_moe(
                     else:
                         t_dev = t_raw.to(device=dev, dtype=torch.float16).contiguous()
                     awq_tensors.setdefault(pref, {})[leaf] = t_dev
+                    continue
+
+                mapped_k = remap_non_expert_key(k, model)
+                if ne_mode != "none" and mapped_k.endswith(".weight"):
+                    mapped_pref = mapped_k[: -len(".weight")]
+                    if _should_quantize_non_expert(mapped_pref, ne_mode):
+                        ck_qw = f"{mapped_pref}.qweight"
+                        ck_sc = f"{mapped_pref}.scales"
+                        if ck_qw in nf4_cached_tensors and ck_sc in nf4_cached_tensors:
+                            nf4_tensors[mapped_pref] = {
+                                "qweight": nf4_cached_tensors[ck_qw],
+                                "scales": nf4_cached_tensors[ck_sc],
+                            }
+                            continue
+                        t_raw = sf.get_tensor(k)
+                        if (
+                            t_raw.ndim == 2
+                            and t_raw.is_floating_point()
+                            and int(t_raw.shape[0]) >= 64
+                            and int(t_raw.shape[1]) % ne_gs == 0
+                        ):
+                            t_gpu = t_raw.to(device=dev, dtype=dtype)
+                            qw, sc = quantize_nf4_groupwise(t_gpu, group_size=ne_gs)
+                            del t_gpu
+                            nf4_tensors[mapped_pref] = {"qweight": qw, "scales": sc}
+                            if nf4_cache_path is not None:
+                                nf4_to_save[ck_qw] = qw.cpu()
+                                nf4_to_save[ck_sc] = sc.cpu()
+                            continue
+                        # Fallback to standard FP16/BF16 if shape is not eligible
+                        t_dev = t_raw.to(device=dev, dtype=dtype) if t_raw.is_floating_point() else t_raw.to(device=dev)
+                        dense_non_expert[mapped_k] = t_dev
+                        continue
+
+                t_raw = sf.get_tensor(k)
+                if t_raw.is_floating_point():
+                    t_dev = t_raw.to(device=dev, dtype=dtype)
                 else:
-                    t_raw = sf.get_tensor(k)
-                    if t_raw.is_floating_point():
-                        t_dev = t_raw.to(device=dev, dtype=dtype)
-                    else:
-                        t_dev = t_raw.to(device=dev)
-                    dense_non_expert[remap_non_expert_key(k, model)] = t_dev
+                    t_dev = t_raw.to(device=dev)
+                dense_non_expert[mapped_k] = t_dev
+
+    if nf4_to_save and nf4_cache_path is not None:
+        from safetensors.torch import save_file as _st_save_file
+        nf4_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ne = nf4_cache_path.with_suffix(".safetensors.tmp")
+        _st_save_file(nf4_to_save, str(tmp_ne))
+        os.replace(tmp_ne, nf4_cache_path)
+        nf4_to_save.clear()
+    nf4_cached_tensors.clear()
 
     # Re-initialize rotary embeddings cleanly on target device
     if hasattr(model, "model") and hasattr(model.model, "rotary_emb"):
@@ -2643,6 +2900,28 @@ def load_elastic_moe(
         awq_mod.bias = bs
         setattr(parent, seg[-1], awq_mod)
 
+    # Bind NF4-quantized non-expert layers (shared_expert / self_attn / dense mlp)
+    non_expert_nf4_scratch: List[Optional[torch.Tensor]] = [None]
+    for mapped_pref, parts_dict in nf4_tensors.items():
+        seg = mapped_pref.split(".")
+        parent = model
+        for p in seg[:-1]:
+            parent = getattr(parent, p)
+        qw = parts_dict["qweight"]
+        sc = parts_dict["scales"]
+        bs = dense_non_expert.pop(f"{mapped_pref}.bias", None)
+        nf4_mod = ElasticNF4Linear(
+            in_features=int(qw.shape[1] * 2),
+            out_features=int(qw.shape[0]),
+            has_bias=(bs is not None),
+            group_size=ne_gs,
+            scratch_holder=non_expert_nf4_scratch,
+        )
+        nf4_mod.qweight = qw
+        nf4_mod.scales = sc
+        nf4_mod.bias = bs
+        setattr(parent, seg[-1], nf4_mod)
+
     # Assign standard non-expert parameters & buffers directly onto GPU modules
     for full_key, tensor in dense_non_expert.items():
         seg = full_key.split(".")
@@ -2655,6 +2934,27 @@ def load_elastic_moe(
         else:
             setattr(parent, leaf, nn.Parameter(tensor, requires_grad=False))
 
+    if nf4_tensors:
+        # Fuse NF4 shared_expert (gate+up+SiLU -> single CUDA launch) when using SiLU activation
+        shared_mid_holder: List[Optional[torch.Tensor]] = [None]
+        if hasattr(model, "model") and hasattr(model.model, "layers"):
+            for layer in model.model.layers:
+                mlp = getattr(layer, "mlp", None)
+                se = getattr(mlp, "shared_expert", None) if mlp is not None else None
+                if (
+                    se is not None
+                    and isinstance(getattr(se, "gate_proj", None), ElasticNF4Linear)
+                    and isinstance(getattr(se, "up_proj", None), ElasticNF4Linear)
+                    and isinstance(getattr(se, "down_proj", None), ElasticNF4Linear)
+                    and (
+                        isinstance(getattr(se, "act_fn", None), nn.SiLU)
+                        or type(getattr(se, "act_fn", None)).__name__ in ("SiLUActivation", "SiLU")
+                    )
+                ):
+                    mlp.shared_expert = ElasticNF4SwiGLUMLP(se, shared_mid_holder)
+        # Return temporary quantization scratch blocks to CUDA before auto-sizing Tier-1 VRAM slots
+        torch.cuda.empty_cache()
+
     if getattr(config, "tie_word_embeddings", False) and hasattr(model, "tie_weights"):
         model.tie_weights()
 
@@ -2665,8 +2965,11 @@ def load_elastic_moe(
         if vram_budget_mb is not None:
             budget_bytes = int(vram_budget_mb * 1024 * 1024)
         else:
-            # Scale KV/activation headroom by GPU size (~614 MiB on 6 GiB, capped at 1150 MiB on >=12 GiB)
-            reserve_bytes = min(int(1150 * 1024 * 1024), max(int(512 * 1024 * 1024), int(total_bytes * 0.10)))
+            if kv_reserve_mb is not None:
+                reserve_bytes = max(0, int(kv_reserve_mb * 1024 * 1024))
+            else:
+                # Scale KV/activation headroom by GPU size (~614 MiB on 6 GiB, capped at 1150 MiB on >=12 GiB)
+                reserve_bytes = min(int(1150 * 1024 * 1024), max(int(512 * 1024 * 1024), int(total_bytes * 0.10)))
             budget_bytes = max(0, free_bytes - reserve_bytes)
         num_vram_slots = max(16, budget_bytes // manifest.raw_expert_bytes)
         num_vram_slots = min(num_vram_slots, manifest.num_layers * manifest.num_experts)

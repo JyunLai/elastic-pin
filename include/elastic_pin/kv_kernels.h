@@ -1,0 +1,87 @@
+#pragma once
+
+#include <cstdint>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Pack & symmetrically quantize FP16 K,V [B, H, N, D] into token-major INT8 records:
+ *   per token: [2*B*H*D bytes int8 (K then V)] [pad to 2B] [2*B*H fp16 scales] [pad to 16B]
+ *
+ * Strides are in FP16 elements (innermost D stride must be 1).
+ * Returns 0 on success, non-zero on unsupported shape/alignment (caller falls back).
+ */
+int ep_kv_int8_pack_f16(
+    const void* k_f16,
+    const void* v_f16,
+    int64_t k_stride_b,
+    int64_t k_stride_h,
+    int64_t k_stride_n,
+    int64_t v_stride_b,
+    int64_t v_stride_h,
+    int64_t v_stride_n,
+    uint8_t* dst_u8,
+    int batch_size,
+    int num_kv_heads,
+    int seq_len,
+    int head_dim,
+    int64_t scales_off_bytes,
+    int64_t token_bytes,
+    void* cuda_stream
+);
+
+/**
+ * Unpack & dequantize token-major INT8 KV records [N, token_bytes] directly into
+ * dst_kv [2, B, H, dst_seq_stride, D] FP16 at sequence offset `dst_offset`.
+ *
+ * Returns 0 on success, non-zero on unsupported shape/alignment (caller falls back).
+ */
+int ep_kv_int8_unpack_f16(
+    const uint8_t* src_u8,
+    void* dst_kv_f16,
+    int batch_size,
+    int num_kv_heads,
+    int seq_len,
+    int head_dim,
+    int64_t scales_off_bytes,
+    int64_t token_bytes,
+    int dst_seq_stride,
+    int dst_offset,
+    void* cuda_stream
+);
+
+
+/**
+ * Fused Split-K INT8 Flash-Decoding for single-token decode (q_len == 1).
+ *
+ * Reads Q [B, H_q, 1, D] (FP16) and token-major INT8 KV [S, token_bytes] (uint8)
+ * directly (no FP16 active_kv unpack), supporting both MHA and GQA (H_q % H_kv == 0),
+ * and writes O [B, H_q, 1, D] (FP16, contiguous).
+ *
+ * `workspace_f32` must hold at least `B * H_q * max_splits * (D + 2)` floats.
+ * Returns 0 on success, non-zero on unsupported shape/alignment (caller falls back).
+ */
+int ep_kv_int8_flash_decode_f16(
+    const void* q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const uint8_t* kv_u8,
+    void* out_f16,
+    float* workspace_f32,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int seq_len,
+    int head_dim,
+    int64_t scales_off_bytes,
+    int64_t token_bytes,
+    float softmax_scale,
+    int max_splits,
+    void* cuda_stream
+);
+
+#ifdef __cplusplus
+}
+#endif
