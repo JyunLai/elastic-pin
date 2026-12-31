@@ -24,14 +24,15 @@ except ImportError:
     load_elastic_model = None
 
 try:
-    from .kv_cache import ElasticKVCache, ElasticKVLayer, enable_elastic_flash_decode, prefill_chunked, register_elastic_attention
+    from .kv_cache import ElasticKVCache, ElasticKVLayer, enable_elastic_flash_decode, prefill_chunked, rebalance_moe_kv, register_elastic_attention
 
-    __all__.extend(["ElasticKVCache", "ElasticKVLayer", "enable_elastic_flash_decode", "prefill_chunked", "register_elastic_attention"])
+    __all__.extend(["ElasticKVCache", "ElasticKVLayer", "enable_elastic_flash_decode", "prefill_chunked", "rebalance_moe_kv", "register_elastic_attention"])
 except ImportError:
     ElasticKVCache = None
     ElasticKVLayer = None
     enable_elastic_flash_decode = None
     prefill_chunked = None
+    rebalance_moe_kv = None
     register_elastic_attention = None
 
 try:

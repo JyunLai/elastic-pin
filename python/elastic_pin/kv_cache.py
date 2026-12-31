@@ -687,6 +687,8 @@ class ElasticKVCache(Cache):
         self._offload_pos_of: Dict[int, int] = {
             lidx: pos for pos, lidx in enumerate(self._offloaded_layer_ids)
         }
+        # Permanent host backing index per originally-offloaded layer (preserved across promotions)
+        self._host_pos_of: Dict[int, int] = dict(self._offload_pos_of)
 
         layers = [ElasticKVLayer(self, i) for i in range(self.num_layers)]
         # Disable HF's built-in naive CPU offloading; ElasticKVCache manages DMA directly.
@@ -961,7 +963,7 @@ class ElasticKVCache(Cache):
             )
 
     def _layer_byte_offset(self, layer_idx: int) -> int:
-        pos = self._offload_pos_of[layer_idx]
+        pos = self._host_pos_of[layer_idx]
         return pos * self._layer_stride_bytes
 
     def _ensure_resident_capacity(self, layer_idx: int, req_len: int) -> torch.Tensor:
@@ -1084,9 +1086,9 @@ class ElasticKVCache(Cache):
                 int(self.pool.h2d_stream_ptr),
             )
         else:
-            pos = self._offload_pos_of[layer_idx]
+            host_pos = self._host_pos_of[layer_idx]
             with torch.cuda.stream(self._h2d_stream):
-                raw_buf[:seq_len].copy_(self._pageable_host[pos, :seq_len], non_blocking=False)
+                raw_buf[:seq_len].copy_(self._pageable_host[host_pos, :seq_len], non_blocking=False)
 
         self.h2d_bytes += num_bytes
         ev = torch.cuda.Event()
@@ -1367,8 +1369,9 @@ class ElasticKVCache(Cache):
                     int(self.pool.d2h_stream_ptr),
                 )
             else:
+                host_pos = self._host_pos_of[layer_idx]
                 with torch.cuda.stream(self._d2h_stream):
-                    self._pageable_host[pos, old_len:total_len].copy_(d2h_buf[:1], non_blocking=False)
+                    self._pageable_host[host_pos, old_len:total_len].copy_(d2h_buf[:1], non_blocking=False)
             self.d2h_bytes += d2h_bytes
             done_ev = torch.cuda.Event()
             done_ev.record(self._d2h_stream)
@@ -1423,8 +1426,9 @@ class ElasticKVCache(Cache):
                     int(self.pool.d2h_stream_ptr),
                 )
             else:
+                host_pos = self._host_pos_of[layer_idx]
                 with torch.cuda.stream(self._d2h_stream):
-                    self._pageable_host[pos, old_len:total_len].copy_(
+                    self._pageable_host[host_pos, old_len:total_len].copy_(
                         d2h_buf[:new_len], non_blocking=False
                     )
             self.d2h_bytes += d2h_bytes
@@ -1496,8 +1500,8 @@ class ElasticKVCache(Cache):
             )
             self._d2h_stream.synchronize()
         else:
-            pos = self._offload_pos_of[layer_idx]
-            self._pageable_host[pos, :seq_len].copy_(packed.cpu())
+            host_pos = self._host_pos_of[layer_idx]
+            self._pageable_host[host_pos, :seq_len].copy_(packed.cpu())
         for slot in (0, 1):
             if self._prefetched_in_slot[slot] is not None and self._prefetched_in_slot[slot][0] == layer_idx:
                 self._prefetched_in_slot[slot] = None
@@ -1546,8 +1550,8 @@ class ElasticKVCache(Cache):
             self._h2d_stream.synchronize()
             self.pool.poll_events()
         else:
-            pos = self._offload_pos_of[layer_idx]
-            tmp.copy_(self._pageable_host[pos, :seq_len])
+            host_pos = self._host_pos_of[layer_idx]
+            tmp.copy_(self._pageable_host[host_pos, :seq_len])
         if self._is_quantized:
             out_kv = torch.empty(
                 (2, self._batch_size, self._num_kv_heads, seq_len, self._head_dim),
@@ -1560,6 +1564,166 @@ class ElasticKVCache(Cache):
             tmp[:, 0].permute(1, 2, 0, 3).contiguous(),
             tmp[:, 1].permute(1, 2, 0, 3).contiguous(),
         )
+
+    def release_prefill_scratch(
+        self,
+        *,
+        model: Any = None,
+        moe_cache: Any = None,
+        empty_cache: bool = True,
+    ) -> None:
+        """Free prefill-only FP16 KV active scratch, oversized D2H buffers, and NF4/AWQ scratch."""
+        self.synchronize()
+        self._active_kv = None
+        # Shrink oversized prefill D2H staging buffers so decode allocates tiny 64-tok buffers
+        for slot in (0, 1):
+            b = self._d2h_slots[slot]
+            if b is not None and b.shape[0] > 64:
+                self._d2h_slots[slot] = None
+                self._d2h_done_events[slot] = None
+        if moe_cache is not None and hasattr(moe_cache, "release_prefill_scratch"):
+            moe_cache.release_prefill_scratch()
+        if model is not None and hasattr(model, "modules"):
+            for mod in model.modules():
+                sh = getattr(mod, "_scratch_holder", None)
+                if isinstance(sh, list) and len(sh) > 0:
+                    sh[0] = None
+        if empty_cache and self._device is not None and self._device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def promote_resident_layers(
+        self,
+        *,
+        max_layers: Optional[int] = None,
+        headroom_mb: float = 160.0,
+        target_capacity: Optional[int] = None,
+        model: Any = None,
+        moe_cache: Any = None,
+        reclaim_promoted_host: bool = True,
+    ) -> int:
+        """Dynamically promote offloaded KV layers into GPU-resident slots after prefill.
+
+        Reclaims prefill scratch and allocator fragmentation first. If all remaining offloaded
+        layers fit once double-buffered H2D staging slots are also freed, releases those slots
+        first so the cache can achieve 100% full GPU residency with zero workspace overhead.
+
+        Returns the number of layers promoted in this call.
+        """
+        if not self._allocated or not self._offloaded_layer_ids:
+            return 0
+        if self._device is None or self._device.type != "cuda":
+            return 0
+
+        self.release_prefill_scratch(model=model, moe_cache=moe_cache, empty_cache=True)
+
+        rem_ids = list(self._offloaded_layer_ids)
+        rem_count = len(rem_ids)
+        cap = self.max_seq_len if target_capacity is None else min(self.max_seq_len, max(1, int(target_capacity)))
+        max_seq_now = max((self.layers[l]. _seq_len for l in rem_ids), default=0)
+        cap = max(cap, max_seq_now)
+        layer_bytes = cap * self._token_bytes
+
+        # Invalidate any pending prefetch state before modifying resident/offloaded split
+        self._prefetched_in_slot = [None, None]
+        self._h2d_done_events = [None, None]
+        self._raw_consume_events = [None, None]
+        self._d2h_done_events = [None, None]
+        self._layer_d2h_events.clear()
+
+        # Calculate live free VRAM + reclaimable offloaded staging workspace if promoting ALL layers
+        torch.cuda.synchronize(self._device)
+        free_bytes, _ = torch.cuda.mem_get_info(self._device)
+        headroom_bytes = int(max(0.0, float(headroom_mb)) * 1024 * 1024)
+        avail_bytes = max(0, free_bytes - headroom_bytes)
+
+        ws_reclaim_bytes = 0
+        for b in self._raw_slots:
+            if b is not None:
+                ws_reclaim_bytes += b.numel() * b.element_size()
+        for b in self._d2h_slots:
+            if b is not None:
+                ws_reclaim_bytes += b.numel() * b.element_size()
+
+        want_all = (max_layers is None or int(max_layers) >= rem_count)
+        promote_all = False
+        if want_all and self._is_quantized and (avail_bytes + ws_reclaim_bytes) >= rem_count * layer_bytes:
+            promote_all = True
+            target_promote = rem_count
+            # Release offloaded staging buffers first to unlock full-residency VRAM!
+            self._raw_slots = [None, None]
+            self._d2h_slots = [None, None]
+            torch.cuda.empty_cache()
+        else:
+            fit_count = avail_bytes // max(layer_bytes, 1)
+            if max_layers is not None:
+                target_promote = min(rem_count, max(0, int(max_layers)), fit_count)
+            else:
+                target_promote = min(rem_count, fit_count)
+            # If promoting all remaining layers (non-quantized or already fits), allow full promotion
+            if target_promote == rem_count:
+                promote_all = True
+
+        if target_promote <= 0:
+            return 0
+
+        promoted = 0
+        for lidx in rem_ids[:target_promote]:
+            seq_len = self.layers[lidx]._seq_len
+            try:
+                if self._is_quantized:
+                    buf = torch.empty((cap, self._token_bytes), dtype=torch.uint8, device=self._device)
+                    if seq_len > 0:
+                        alloc_ev = torch.cuda.Event()
+                        alloc_ev.record(torch.cuda.current_stream(self._device))
+                        self._h2d_stream.wait_event(alloc_ev)
+                        if self.backend == "elastic_pin":
+                            assert self.pool is not None
+                            self.pool.copy_to_device_async(
+                                self._layer_byte_offset(lidx),
+                                seq_len * self._token_bytes,
+                                int(buf.data_ptr()),
+                                int(self.pool.h2d_stream_ptr),
+                            )
+                            self._h2d_stream.synchronize()
+                            self.pool.poll_events()
+                        else:
+                            host_pos = self._host_pos_of[lidx]
+                            buf[:seq_len].copy_(self._pageable_host[host_pos, :seq_len])
+                else:
+                    buf = torch.empty(
+                        (2, self._batch_size, self._num_kv_heads, cap, self._head_dim),
+                        dtype=self._dtype,
+                        device=self._device,
+                    )
+                    if seq_len > 0:
+                        k_tmp, v_tmp = self.get_layer_kv(lidx)
+                        buf[0, :, :, :seq_len, :].copy_(k_tmp)
+                        buf[1, :, :, :seq_len, :].copy_(v_tmp)
+                        del k_tmp, v_tmp
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                break
+
+            self._resident_bufs[lidx] = buf
+            self.resident_layers += 1
+            promoted += 1
+
+        self._offloaded_layer_ids = list(range(self.resident_layers, self.num_layers))
+        self._offload_pos_of = {
+            lidx: pos for pos, lidx in enumerate(self._offloaded_layer_ids)
+        }
+
+        if not self._offloaded_layer_ids:
+            self._raw_slots = [None, None]
+            self._d2h_slots = [None, None]
+            if reclaim_promoted_host and self.pool is not None:
+                self.pool.reclaim_now(self.pool.num_slabs)
+            torch.cuda.empty_cache()
+        elif promote_all and self._offloaded_layer_ids:
+            # Stopped early due to OOM after releasing staging slots; _ensure_raw_slot will lazily rebuild
+            torch.cuda.empty_cache()
+
+        return promoted
 
     def synchronize(self) -> None:
         """Wait for all pending H2D and D2H KV transfers to complete."""
@@ -1727,4 +1891,132 @@ def prefill_chunked(
             if mask_slice is not None:
                 kw_last["attention_mask"] = mask_slice
             out = model(**kw_last)
+    if isinstance(cache, ElasticKVCache) and cache.fused_decode:
+        cache.release_prefill_scratch(model=model, empty_cache=True)
     return out
+
+
+def rebalance_moe_kv(
+    moe_cache: Any,
+    kv_cache: "ElasticKVCache",
+    *,
+    model: Any = None,
+    min_moe_slots: int = 256,
+    headroom_mb: float = 180.0,
+    target_kv_resident: Optional[int] = None,
+    preserve_hot_experts: bool = True,
+) -> Dict[str, Any]:
+    """Dynamically rebalance VRAM between MoE Tier-1 expert slots and ElasticKVCache after prefill.
+
+    At long contexts (16K-32K+), each offloaded KV layer consumes tens of MiB/token of PCIe
+    bandwidth while cold LFU MoE slots contribute negligible hit rate. Borrowing cold MoE
+    slots to promote KV layers into GPU residency delivers >10x PCIe bandwidth ROI and can
+    achieve 100% resident INT4 KV on 6 GiB GPUs.
+    """
+    import time
+
+    t0 = time.perf_counter()
+    before_res = int(kv_cache.resident_layers)
+    before_slots = int(moe_cache.num_vram_slots)
+
+    if not kv_cache._allocated or not kv_cache._offloaded_layer_ids:
+        return {
+            "before_resident": before_res,
+            "after_resident": before_res,
+            "promoted_layers": 0,
+            "before_moe_slots": before_slots,
+            "after_moe_slots": before_slots,
+            "borrowed_moe_slots": 0,
+            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    # Step 1: Defragment & free all prefill-only scratch buffers first
+    kv_cache.release_prefill_scratch(model=model, moe_cache=moe_cache, empty_cache=True)
+
+    dev = kv_cache._device
+    if dev is None or dev.type != "cuda":
+        return {
+            "before_resident": before_res,
+            "after_resident": before_res,
+            "promoted_layers": 0,
+            "before_moe_slots": before_slots,
+            "after_moe_slots": before_slots,
+            "borrowed_moe_slots": 0,
+            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    rem_layers = len(kv_cache._offloaded_layer_ids)
+    desired_promote = rem_layers if target_kv_resident is None else max(0, min(rem_layers, int(target_kv_resident) - before_res))
+    if desired_promote <= 0:
+        return {
+            "before_resident": before_res,
+            "after_resident": before_res,
+            "promoted_layers": 0,
+            "before_moe_slots": before_slots,
+            "after_moe_slots": before_slots,
+            "borrowed_moe_slots": 0,
+            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+    layer_bytes = kv_cache.max_seq_len * kv_cache._token_bytes
+    ws_reclaim_bytes = 0
+    for b in kv_cache._raw_slots:
+        if b is not None:
+            ws_reclaim_bytes += b.numel() * b.element_size()
+    for b in kv_cache._d2h_slots:
+        if b is not None:
+            ws_reclaim_bytes += b.numel() * b.element_size()
+
+    torch.cuda.synchronize(dev)
+    free_bytes, _ = torch.cuda.mem_get_info(dev)
+    headroom_bytes = int(max(0.0, float(headroom_mb)) * 1024 * 1024)
+    avail_bytes = max(0, free_bytes - headroom_bytes)
+
+    raw_expert_bytes = int(moe_cache.manifest.raw_expert_bytes)
+    floor_slots = max(16, min(before_slots, int(min_moe_slots)))
+    max_borrow_slots = max(0, before_slots - floor_slots)
+    max_borrow_bytes = max_borrow_slots * raw_expert_bytes
+
+    # Determine integer number of KV layers achievable (and exact MoE slots needed, zero waste)
+    want_full = (desired_promote == rem_layers) and kv_cache._is_quantized
+    full_net_bytes = max(0, rem_layers * layer_bytes - ws_reclaim_bytes)
+    # Small 16 MiB alignment buffer so CUDA allocator rounding never falls 1 layer short
+    align_pad = 16 * 1024 * 1024
+
+    slots_to_borrow = 0
+    plan_promote = desired_promote
+    if want_full and (avail_bytes + max_borrow_bytes) >= (full_net_bytes + align_pad):
+        shortfall = max(0, full_net_bytes + align_pad - avail_bytes)
+        slots_to_borrow = min(max_borrow_slots, (shortfall + raw_expert_bytes - 1) // raw_expert_bytes)
+        plan_promote = rem_layers
+    else:
+        max_total_avail = avail_bytes + max_borrow_bytes
+        plan_promote = min(desired_promote, max_total_avail // max(layer_bytes, 1))
+        if plan_promote > 0:
+            needed_bytes = plan_promote * layer_bytes + align_pad
+            shortfall = max(0, needed_bytes - avail_bytes)
+            slots_to_borrow = min(max_borrow_slots, (shortfall + raw_expert_bytes - 1) // raw_expert_bytes)
+
+    if slots_to_borrow > 0:
+        moe_cache.resize_vram_slots(
+            before_slots - slots_to_borrow,
+            preserve_hot=preserve_hot_experts,
+            empty_cache=True,
+        )
+
+    promoted = kv_cache.promote_resident_layers(
+        max_layers=plan_promote,
+        headroom_mb=headroom_mb,
+        model=model,
+        moe_cache=moe_cache,
+    )
+
+    return {
+        "before_resident": before_res,
+        "after_resident": int(kv_cache.resident_layers),
+        "promoted_layers": int(promoted),
+        "before_moe_slots": before_slots,
+        "after_moe_slots": int(moe_cache.num_vram_slots),
+        "borrowed_moe_slots": before_slots - int(moe_cache.num_vram_slots),
+        "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+    }

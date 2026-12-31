@@ -709,3 +709,149 @@ def test_int4_auto_configure_sizing():
     finally:
         kv4.close()
         kv8.close()
+
+
+@pytest.mark.parametrize("kv_quant", ["int4", "int8", "none"])
+@pytest.mark.parametrize("backend", ["elastic_pin", "cpu_pageable"])
+def test_promote_resident_layers_partial_and_full(kv_quant: str, backend: str):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(77)
+    B, Hq, Hkv, D = 1, 8, 4, 128
+    n_layers = 6
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    kv = ElasticKVCache(
+        num_layers=n_layers,
+        max_seq_len=384,
+        resident_layers=1,
+        backend=backend,
+        kv_quant=kv_quant,
+        kv_group_size=64,
+        fused_decode=(kv_quant in ("int4", "int8")),
+        gpu_chunk_tokens=128,
+        enable_bg_daemon=False,
+    )
+    try:
+        # Prefill 256 tokens across 6 layers (1 resident, 5 offloaded)
+        ref_kv = []
+        for l in range(n_layers):
+            k = torch.randn((B, Hkv, 256, D), dtype=torch.float16, device="cuda")
+            v = torch.randn((B, Hkv, 256, D), dtype=torch.float16, device="cuda")
+            kv.update(k, v, l)
+            ref_kv.append(kv.get_layer_kv(l))
+
+        # Partial promotion: 1 -> 3 resident (3 remain offloaded, host offsets must remain valid!)
+        p1 = kv.promote_resident_layers(max_layers=2, headroom_mb=50.0)
+        assert p1 == 2
+        assert kv.resident_layers == 3
+        assert kv._offloaded_layer_ids == [3, 4, 5]
+
+        # Decode 1 step across mixed resident + offloaded layers & verify exact match
+        for l in range(n_layers):
+            k0, v0 = kv.get_layer_kv(l)
+            assert torch.equal(k0, ref_kv[l][0])
+            assert torch.equal(v0, ref_kv[l][1])
+
+            q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda")
+            k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            res_k, res_v = kv.update(k1, v1, l)
+            if isinstance(res_k, _FusedInt8KVHandle):
+                out, _ = elastic_int8_attention_forward(_DummyMod(), q, res_k, None, None, scaling=scale)
+                k_all, v_all = kv.get_layer_kv(l)
+                ref = torch.nn.functional.scaled_dot_product_attention(
+                    q, k_all.repeat_interleave(Hq // Hkv, dim=1), v_all.repeat_interleave(Hq // Hkv, dim=1), scale=scale
+                ).transpose(1, 2)
+                assert float((out - ref).abs().max()) < 5e-3
+            else:
+                assert res_k.shape == (B, Hkv, 257, D)
+
+        # Full promotion: 3 -> 6 resident (0 offloaded, raw_slots freed)
+        p2 = kv.promote_resident_layers(headroom_mb=50.0)
+        assert p2 == 3
+        assert kv.resident_layers == n_layers
+        assert kv._offloaded_layer_ids == []
+        assert kv._raw_slots == [None, None]
+
+        # Decode another step with 100% resident layers
+        for l in range(n_layers):
+            q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda")
+            k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            res_k, res_v = kv.update(k1, v1, l)
+            if isinstance(res_k, _FusedInt8KVHandle):
+                out, _ = elastic_int8_attention_forward(_DummyMod(), q, res_k, None, None, scaling=scale)
+                assert out.shape == (B, 1, Hq, D)
+            assert kv.layers[l]._seq_len == 258
+    finally:
+        kv.close()
+
+
+def test_moe_resize_vram_slots_and_rebalance(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin import ElasticKVCache, MoEExpertSlabCache, pack_moe_experts_from_tensors, rebalance_moe_kv
+
+    torch.manual_seed(99)
+    L, E, H, I = 2, 16, 256, 512
+    expert_iter = [
+        (
+            l,
+            e,
+            torch.randn((2 * I, H), dtype=torch.float16),
+            torch.randn((H, I), dtype=torch.float16),
+        )
+        for l in range(L)
+        for e in range(E)
+    ]
+    bin_path, manifest = pack_moe_experts_from_tensors(
+        expert_iter,
+        num_layers=L,
+        num_experts=E,
+        hidden_dim=H,
+        intermediate_dim=I,
+        dtype=torch.float16,
+        out_path=tmp_path / "tiny_moe.epmoe",
+        quant="nf4",
+        group_size=64,
+        slab_align_bytes=4096,
+    )
+    moe = MoEExpertSlabCache(bin_path, manifest, num_vram_slots=24, enable_bg_daemon=False, enable_cpu_fallback=False)
+    kv = ElasticKVCache(num_layers=4, max_seq_len=256, resident_layers=0, kv_quant="int4", fused_decode=True, enable_bg_daemon=False)
+    try:
+        # Touch a few experts so LFU frequencies are populated
+        x = torch.randn((1, H), dtype=torch.float16, device="cuda")
+        top_idx = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device="cuda")
+        top_wt = torch.tensor([[0.25, 0.25, 0.25, 0.25]], dtype=torch.float16, device="cuda")
+        for _ in range(5):
+            y_before = moe.forward_layer_experts(layer_idx=0, hidden_states=x, top_k_index=top_idx, top_k_weights=top_wt, act_fn=torch.nn.functional.silu)
+        hot_key = (0, 0)
+        assert hot_key in moe._key_to_slot
+
+        # Shrink MoE slots 24 -> 12 and verify hot experts stay cached & outputs match identically
+        new_n = moe.resize_vram_slots(12, preserve_hot=True)
+        assert new_n == 12
+        assert moe.num_vram_slots == 12
+        assert hot_key in moe._key_to_slot
+        y_after = moe.forward_layer_experts(layer_idx=0, hidden_states=x, top_k_index=top_idx, top_k_weights=top_wt, act_fn=torch.nn.functional.silu)
+        assert float((y_before - y_after).abs().max()) < 1e-3
+
+        # Test rebalance_moe_kv coordination
+        for l in range(4):
+            kv.update(
+                torch.randn((1, 4, 128, 128), dtype=torch.float16, device="cuda"),
+                torch.randn((1, 4, 128, 128), dtype=torch.float16, device="cuda"),
+                l,
+            )
+        info = rebalance_moe_kv(moe, kv, min_moe_slots=8, headroom_mb=50.0)
+        assert info["after_resident"] == 4
+        assert info["promoted_layers"] == 4
+    finally:
+        kv.close()
+        moe.close()

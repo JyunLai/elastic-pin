@@ -758,99 +758,15 @@ class MoEExpertSlabCache:
         self.h2d_stream = torch.cuda.ExternalStream(self.pool.h2d_stream_ptr, device=self.device)
 
         # Tier-1: Contiguous pre-allocated VRAM Slot Buffer (zero-copy views for FP16, NF4, or AWQ)
-        gu_nbytes = manifest.gate_up_bytes
-        gu_z_nbytes = manifest.gate_up_zeros_bytes
-        gu_s_nbytes = manifest.gate_up_scales_bytes
-        dn_nbytes = manifest.down_bytes
-        dn_z_nbytes = manifest.down_zeros_bytes
-        dn_s_nbytes = manifest.down_scales_bytes
-        raw_nbytes = manifest.raw_expert_bytes
-        self._vram_buffer = torch.empty(
-            (self.num_vram_slots, raw_nbytes), dtype=torch.uint8, device=self.device
-        )
-        self._vram_f16_view: Optional[torch.Tensor] = (
-            self._vram_buffer.view(torch.float16)
-            if (self.quant_mode in ("nf4", "awq") and raw_nbytes % 2 == 0)
-            else None
-        )
-        self._vram_i32_view: Optional[torch.Tensor] = (
-            self._vram_buffer.view(torch.int32)
-            if (self.quant_mode == "awq" and raw_nbytes % 4 == 0)
-            else None
-        )
+        self._vram_buffer: Optional[torch.Tensor] = None
+        self._vram_f16_view: Optional[torch.Tensor] = None
+        self._vram_i32_view: Optional[torch.Tensor] = None
         self._slots: List[_VramSlot] = []
-        for sid in range(self.num_vram_slots):
-            row = self._vram_buffer[sid]
-            gu_z_view = None
-            dn_z_view = None
-            if self.quant_mode == "nf4":
-                p0 = 0
-                p1 = p0 + gu_nbytes
-                p2 = p1 + gu_s_nbytes
-                p3 = p2 + dn_nbytes
-                p4 = p3 + dn_s_nbytes
-                gu_view = row[p0:p1].view(2 * manifest.intermediate_dim, manifest.hidden_dim // 2)
-                gu_s_view = row[p1:p2].view(torch.float16).view(
-                    2 * manifest.intermediate_dim, manifest.hidden_dim // self.group_size
-                )
-                dn_view = row[p2:p3].view(manifest.hidden_dim, manifest.intermediate_dim // 2)
-                dn_s_view = row[p3:p4].view(torch.float16).view(
-                    manifest.hidden_dim, manifest.intermediate_dim // self.group_size
-                )
-            elif self.quant_mode == "awq":
-                p0 = 0
-                p1 = p0 + gu_nbytes
-                p2 = p1 + gu_z_nbytes
-                p3 = p2 + gu_s_nbytes
-                p4 = p3 + dn_nbytes
-                p5 = p4 + dn_z_nbytes
-                p6 = p5 + dn_s_nbytes
-                gu_view = row[p0:p1].view(torch.int32).view(
-                    manifest.hidden_dim, (2 * manifest.intermediate_dim) // 8
-                )
-                gu_z_view = row[p1:p2].view(torch.int32).view(
-                    manifest.hidden_dim // self.group_size, (2 * manifest.intermediate_dim) // 8
-                )
-                gu_s_view = row[p2:p3].view(torch.float16).view(
-                    manifest.hidden_dim // self.group_size, 2 * manifest.intermediate_dim
-                )
-                dn_view = row[p3:p4].view(torch.int32).view(
-                    manifest.intermediate_dim, manifest.hidden_dim // 8
-                )
-                dn_z_view = row[p4:p5].view(torch.int32).view(
-                    manifest.intermediate_dim // self.group_size, manifest.hidden_dim // 8
-                )
-                dn_s_view = row[p5:p6].view(torch.float16).view(
-                    manifest.intermediate_dim // self.group_size, manifest.hidden_dim
-                )
-            else:
-                gu_view = row[:gu_nbytes].view(self.weight_dtype).view(
-                    2 * manifest.intermediate_dim, manifest.hidden_dim
-                )
-                dn_view = row[gu_nbytes : gu_nbytes + dn_nbytes].view(self.weight_dtype).view(
-                    manifest.hidden_dim, manifest.intermediate_dim
-                )
-                gu_s_view = None
-                dn_s_view = None
-            self._slots.append(
-                _VramSlot(
-                    slot_id=sid,
-                    raw_u8=row,
-                    gate_up_view=gu_view,
-                    down_view=dn_view,
-                    gate_up_scales_view=gu_s_view,
-                    down_scales_view=dn_s_view,
-                    gate_up_zeros_view=gu_z_view,
-                    down_zeros_view=dn_z_view,
-                    ready_event=torch.cuda.Event(),
-                    last_use_event=torch.cuda.Event(),
-                )
-            )
-
         self._key_to_slot: Dict[Tuple[int, int], int] = {}
-        self._free_slots: List[int] = list(range(self.num_cache_slots - 1, -1, -1))
-        self._scratch_slots: List[_VramSlot] = self._slots[self.num_cache_slots :]
+        self._free_slots: List[int] = []
+        self._scratch_slots: List[_VramSlot] = []
         self._scratch_cursor = 0
+        self._init_vram_pool(self.num_vram_slots)
         self._lfu_freq: Dict[Tuple[int, int], int] = {}
         self._lfu_seq: Dict[Tuple[int, int], int] = {}
         self._victim_heap: List[Tuple[int, int, Tuple[int, int]]] = []
@@ -1219,6 +1135,198 @@ class MoEExpertSlabCache:
         finally:
             if acquired:
                 self.pool.release_host_range(off, raw_nbytes)
+
+    def _init_vram_pool(self, num_slots: int) -> None:
+        manifest = self.manifest
+        total_experts = manifest.num_layers * manifest.num_experts
+        self.num_vram_slots = min(max(1, int(num_slots)), total_experts)
+        if self.num_vram_slots >= total_experts:
+            self.num_scratch_slots = 0
+            self.num_cache_slots = total_experts
+        else:
+            self.num_scratch_slots = 4 if self.num_vram_slots >= 32 else (2 if self.num_vram_slots >= 12 else 0)
+            self.num_cache_slots = self.num_vram_slots - self.num_scratch_slots
+
+        gu_nbytes = manifest.gate_up_bytes
+        gu_z_nbytes = manifest.gate_up_zeros_bytes
+        gu_s_nbytes = manifest.gate_up_scales_bytes
+        dn_nbytes = manifest.down_bytes
+        dn_z_nbytes = manifest.down_zeros_bytes
+        dn_s_nbytes = manifest.down_scales_bytes
+        raw_nbytes = manifest.raw_expert_bytes
+
+        self._vram_buffer = torch.empty(
+            (self.num_vram_slots, raw_nbytes), dtype=torch.uint8, device=self.device
+        )
+        self._vram_f16_view = (
+            self._vram_buffer.view(torch.float16)
+            if (self.quant_mode in ("nf4", "awq") and raw_nbytes % 2 == 0)
+            else None
+        )
+        self._vram_i32_view = (
+            self._vram_buffer.view(torch.int32)
+            if (self.quant_mode == "awq" and raw_nbytes % 4 == 0)
+            else None
+        )
+        self._slots = []
+        for sid in range(self.num_vram_slots):
+            row = self._vram_buffer[sid]
+            gu_z_view = None
+            dn_z_view = None
+            if self.quant_mode == "nf4":
+                p0 = 0
+                p1 = p0 + gu_nbytes
+                p2 = p1 + gu_s_nbytes
+                p3 = p2 + dn_nbytes
+                p4 = p3 + dn_s_nbytes
+                gu_view = row[p0:p1].view(2 * manifest.intermediate_dim, manifest.hidden_dim // 2)
+                gu_s_view = row[p1:p2].view(torch.float16).view(
+                    2 * manifest.intermediate_dim, manifest.hidden_dim // self.group_size
+                )
+                dn_view = row[p2:p3].view(manifest.hidden_dim, manifest.intermediate_dim // 2)
+                dn_s_view = row[p3:p4].view(torch.float16).view(
+                    manifest.hidden_dim, manifest.intermediate_dim // self.group_size
+                )
+            elif self.quant_mode == "awq":
+                p0 = 0
+                p1 = p0 + gu_nbytes
+                p2 = p1 + gu_z_nbytes
+                p3 = p2 + gu_s_nbytes
+                p4 = p3 + dn_nbytes
+                p5 = p4 + dn_z_nbytes
+                p6 = p5 + dn_s_nbytes
+                gu_view = row[p0:p1].view(torch.int32).view(
+                    manifest.hidden_dim, (2 * manifest.intermediate_dim) // 8
+                )
+                gu_z_view = row[p1:p2].view(torch.int32).view(
+                    manifest.hidden_dim // self.group_size, (2 * manifest.intermediate_dim) // 8
+                )
+                gu_s_view = row[p2:p3].view(torch.float16).view(
+                    manifest.hidden_dim // self.group_size, 2 * manifest.intermediate_dim
+                )
+                dn_view = row[p3:p4].view(torch.int32).view(
+                    manifest.intermediate_dim, manifest.hidden_dim // 8
+                )
+                dn_z_view = row[p4:p5].view(torch.int32).view(
+                    manifest.intermediate_dim // self.group_size, manifest.hidden_dim // 8
+                )
+                dn_s_view = row[p5:p6].view(torch.float16).view(
+                    manifest.intermediate_dim // self.group_size, manifest.hidden_dim
+                )
+            else:
+                gu_view = row[:gu_nbytes].view(self.weight_dtype).view(
+                    2 * manifest.intermediate_dim, manifest.hidden_dim
+                )
+                dn_view = row[gu_nbytes : gu_nbytes + dn_nbytes].view(self.weight_dtype).view(
+                    manifest.hidden_dim, manifest.intermediate_dim
+                )
+                gu_s_view = None
+                dn_s_view = None
+            self._slots.append(
+                _VramSlot(
+                    slot_id=sid,
+                    raw_u8=row,
+                    gate_up_view=gu_view,
+                    down_view=dn_view,
+                    gate_up_scales_view=gu_s_view,
+                    down_scales_view=dn_s_view,
+                    gate_up_zeros_view=gu_z_view,
+                    down_zeros_view=dn_z_view,
+                    ready_event=torch.cuda.Event(),
+                    last_use_event=torch.cuda.Event(),
+                )
+            )
+
+        self._key_to_slot = {}
+        self._free_slots = list(range(self.num_cache_slots - 1, -1, -1))
+        self._scratch_slots = self._slots[self.num_cache_slots :]
+        self._scratch_cursor = 0
+        self._victim_heap = []
+
+    def release_prefill_scratch(self) -> None:
+        """Free prefill-only dequantization scratch tensors to reclaim VRAM for decode."""
+        self._nf4_scratch_holder[0] = None
+        self._awq_scratch_holder[0] = None
+
+    def resize_vram_slots(
+        self,
+        new_num_slots: int,
+        *,
+        preserve_hot: bool = True,
+        empty_cache: bool = True,
+    ) -> int:
+        """Dynamically resize Tier-1 MoE VRAM slot pool, reloading top LFU hot experts from Tier-2.
+
+        Releases the old contiguous buffer before allocating the new one (zero 2x peak VRAM),
+        keeping all native fused MoE kernels intact while lending cold expert slots to KV cache.
+        """
+        total_experts = self.manifest.num_layers * self.manifest.num_experts
+        target_slots = min(max(1, int(new_num_slots)), total_experts)
+        if target_slots == self.num_vram_slots:
+            return self.num_vram_slots
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+        self.pool.poll_events()
+
+        # Select hottest currently cached experts to preserve in the resized pool
+        hot_keys: List[Tuple[int, int]] = []
+        if preserve_hot and self._key_to_slot:
+            hot_keys = sorted(
+                self._key_to_slot.keys(),
+                key=lambda k: (self._lfu_freq.get(k, 0), self._lfu_seq.get(k, 0)),
+                reverse=True,
+            )
+
+        # Free old VRAM buffer & views BEFORE reallocating (prevents 2x peak & defragments allocator)
+        self.release_prefill_scratch()
+        self._is_fully_preloaded = False
+        self._layer_vram_views.clear()
+        self._layer_vram_f16_views.clear()
+        self._layer_vram_i32_views.clear()
+        self._key_to_slot.clear()
+        self._victim_heap.clear()
+        self._free_slots.clear()
+        self._scratch_slots.clear()
+        self._slots.clear()
+        self._vram_f16_view = None
+        self._vram_i32_view = None
+        self._vram_buffer = None
+        if empty_cache and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        self._init_vram_pool(target_slots)
+
+        if target_slots >= total_experts:
+            self.preload_all_vram()
+            return self.num_vram_slots
+
+        if hot_keys and self.num_cache_slots > 0:
+            keep = hot_keys[: self.num_cache_slots]
+            raw_nbytes = self.manifest.raw_expert_bytes
+            h2d_ptr = self.pool.h2d_stream_ptr
+            alloc_ev = torch.cuda.Event()
+            alloc_ev.record(torch.cuda.current_stream(self.device))
+            self.h2d_stream.wait_event(alloc_ev)
+            for key in keep:
+                lidx, eidx = key
+                sid = self._free_slots.pop()
+                slot = self._slots[sid]
+                off = self.manifest.expert_offset(lidx, eidx)
+                copied = self.pool.try_copy_to_device_if_pinned(
+                    off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr, prepin_on_miss=False
+                )
+                if not copied:
+                    self.pool.copy_to_device_async(
+                        off, raw_nbytes, slot.raw_u8.data_ptr(), cuda_stream_ptr=h2d_ptr
+                    )
+                slot.expert_key = key
+                slot.ready_event.record(self.h2d_stream)
+                self._admit_slot_key(key, sid)
+            self.h2d_stream.synchronize()
+            self.pool.poll_events()
+
+        return self.num_vram_slots
 
     def preload_all_vram(self) -> int:
         """Stream all experts into Tier-1 VRAM when num_cache_slots covers the full model."""
