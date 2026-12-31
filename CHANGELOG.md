@@ -8,11 +8,12 @@
   - Added empirical startup micro-probing (`probe_gemm_compute_dtype`, 1.25x hysteresis, disk-cached by `(gpu, cc, torch, cuda, driver)`, overridable via `ELASTIC_PIN_GEMM_DTYPE=auto|fp16|fp32`) to detect non-Tensor-Core / cuBLAS FP16 fallback stacks without hardcoding GPU models. Tensor Core GPUs stay zero-overhead FP16; non-Tensor-Core GPUs (e.g. GTX 1660 Ti TU116 on `cu135`: `0.44` FP16 vs `3.01` FP32 TFLOPS) automatically switch to direct `_nf4_dequant_fp32_kernel` (**`235.8 GB/s`**, `1.83x` faster than `FP16 + .float()`) + FP32 GEMM with automatic OOM fallback to FP16.
   - Integrated GEMM dtype probing and self-healing legacy profile upgrades into `calibrate.py`.
 - **MoE Batched-Miss Scratch Slot Protection (`python/elastic_pin/moe.py`, `tests/test_moe_scratch_protection.py`):** Fixed a batched prefill scratch-slot aliasing race via in-flight scratch slot tracking and wave pipelining, and added `kv_reserve_mb` budgeting to `load_elastic_moe()`.
-- **Benchmarks (`Qwen/Qwen1.5-MoE-A2.7B-Chat` 14.3B NF4 + `quant_non_experts="shared_attn"` + INT8 Fused KV on GTX 1660 Ti 6 GiB VRAM / 16 GiB Host RAM, NIAH Passkey Recall):**
-  - **4K (`3,929` tok, `chunk=1024`, auto `res=24/24`):** TTFT `44.5s ->` **`12.0s` (`327.9 tok/s`, `3.71x`)**, decode **`24.00 tok/s`**, peak **`5,490.4 MiB`**, NIAH **`PASS`** (`739418`).
-  - **16K (`15,746` tok, `chunk=1024`, auto `res=3/24`):** TTFT `184.7s ->` **`60.3s` (`260.9 tok/s`, `3.06x`)**, decode **`6.97 tok/s`**, peak **`5,548.5 MiB`**, NIAH **`PASS`** (`941627`).
-  - **32K (`30,761` tok, `chunk=512`, auto `res=0/24`):** TTFT `404.1s ->` **`180.4s` (`170.5 tok/s`, `2.24x`)**, decode **`3.56 tok/s`**, peak **`5,559.7 MiB`**, NIAH **`PASS`** (`618394`).
-  - **4K `chunk_size=2048` (`res=0/24`):** TTFT **`9.39s` (`436.3 tok/s`, `4.64x`** vs legacy FP16 `chunk=512`).
+- **Benchmarks (`Qwen/Qwen1.5-MoE-A2.7B-Chat` 14.3B NF4 + `quant_non_experts="shared_attn"` + INT8 Fused KV on GTX 1660 Ti 6 GiB VRAM / 16 GiB Host RAM, `701` T1 slots, NIAH Passkey Recall — `results/v092_long_context_moe_summary.json`):**
+  - **4K (`3,929` tok, `chunk=1024`, auto `res=24/24`):** TTFT `44.5s ->` **`10.7s` (`367.1 tok/s`, `4.16x`)**, decode **`23.57 tok/s`**, peak **`5,472.7 MiB`**, NIAH **`PASS`** (`739418`).
+  - **16K (`15,746` tok, `chunk=1024`, auto `res=3/24`):** TTFT `184.7s ->` **`60.3s` (`261.1 tok/s`, `3.06x`)**, decode **`6.97 tok/s`**, peak **`5,531.8 MiB`**, NIAH **`PASS`** (`941627`).
+  - **32K (`30,761` tok, `chunk=512`, auto `res=0/24`):** TTFT `404.1s ->` **`180.3s` (`170.6 tok/s`, `2.24x`)**, decode **`3.56 tok/s`**, peak **`5,543.1 MiB`**, NIAH **`PASS`** (`618394`).
+  - **4K Chunk Ablation (`res=0/24`, `4,096` tok):** `chunk=512` `43.35s -> 13.50s` (`3.21x`), `chunk=1024` `38.72s -> 10.84s` (`3.57x`), `chunk=2048` `36.01s ->` **`9.34s` (`438.6 tok/s`, `3.86x`)**.
+  - **Reproducible Suite & Visualization:** Added `benchmarks/bench_long_context_moe.py`, `scripts/plot_v092_long_context.py`, `results/v092_long_context_moe_bench.csv`, `results/v092_long_context_moe_summary.json`, and `docs/assets/v092_long_context_moe.png`.
 - **Tests:** `76/76` Python unit tests (`tests/test_moe_scratch_protection.py`, INT8 KV / fused Flash-Decode, direct `NF4 -> FP32` & GEMM probe, self-healing calibration) + `14/14` C++ core unit tests passing.
 
 ## v0.9.1

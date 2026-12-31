@@ -55,17 +55,20 @@ flowchart LR
 
 ## 32K Long-Context MoE, INT8 Fused KV & Auto-Probed Prefill (`v0.9.2`)
 
-`v0.9.2` unlocks **32K-context 14.3B MoE inference on a single 6 GiB consumer GPU** by combining **INT8 Elastic KV offloading with a native CUDA Fused Flash-Decoding kernel** (`libelasticpin_kernels.so`), **VRAM-aware `ElasticKVCache.auto_configure()`**, **batched-miss scratch slot protection**, and **hardware-agnostic auto-probed prefill GEMM dispatch** (with a direct `NF4 -> FP32` Triton dequantizer at `235.8 GB/s`).
+`v0.9.2` unlocks **32K-context 14.3B MoE inference on a single 6 GiB consumer GPU** by combining **INT8 Elastic KV offloading with a native CUDA Fused Flash-Decoding kernel** (`libelasticpin_kernels.so`), **VRAM-aware `ElasticKVCache.auto_configure()`**, **batched-miss scratch slot protection**, and **hardware-agnostic auto-probed prefill GEMM dispatch** (with a direct `NF4 -> FP32` Triton dequantizer at **`234.6 GB/s`**, `1.83x` faster than `FP16 + .float()`).
 
-On an **NVIDIA GeForce GTX 1660 Ti (6 GiB VRAM, SM 7.5 TU116, non-Tensor-Core)** with `16 GiB` host RAM, `Qwen/Qwen1.5-MoE-A2.7B-Chat` (`quant="nf4"`, `quant_non_experts="shared_attn"`, `kv_reserve_mb=720.0`) passes **4K, 16K, and 32K Needle-In-A-Haystack (NIAH)** passkey retrieval inside a single process under `5.56 GiB` peak VRAM — with **`2.2x–3.7x` faster prefill** (up to **`4.64x`** at `chunk=2048`):
+On an **NVIDIA GeForce GTX 1660 Ti (6 GiB VRAM, SM 7.5 TU116, non-Tensor-Core)** with `16 GiB` host RAM, `Qwen/Qwen1.5-MoE-A2.7B-Chat` (`quant="nf4"`, `quant_non_experts="shared_attn"`, `kv_reserve_mb=720.0`, `701` Tier-1 slots) passes **4K, 16K, and 32K Needle-In-A-Haystack (NIAH)** passkey retrieval inside a single process under `5.55 GiB` peak VRAM — cutting prefill latency by **`2.2x–4.1x`** (and **`3.21x–3.86x`** in apples-to-apples 4K chunk ablations, reaching **`438.6 tok/s`** at `chunk=2048`):
+
+![v0.9.2 Long-Context MoE & Auto-Probed Prefill Benchmark](docs/assets/v092_long_context_moe.png)
 
 | Context (NIAH) | Auto Resident KV | Chunk | Legacy FP16 TTFT | `v0.9.2` Auto-Probed TTFT | Prefill Speedup | Decode Speed | Peak VRAM | Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **4K** (`3,929` tok) | `24 / 24` | `1024` | `44.5s` (`88.3 tok/s`) | **`12.0s` (`327.9 tok/s`)** | **`3.71x`** | **`24.00 tok/s`** | `5,490.4 MiB` | **PASS** |
-| **16K** (`15,746` tok) | `3 / 24` | `1024` | `184.7s` (`85.3 tok/s`) | **`60.3s` (`260.9 tok/s`)** | **`3.06x`** | **`6.97 tok/s`** | `5,548.5 MiB` | **PASS** |
-| **32K** (`30,761` tok) | `0 / 24` | `512` | `404.1s` (`76.1 tok/s`) | **`180.4s` (`170.5 tok/s`)** | **`2.24x`** | **`3.56 tok/s`** | `5,559.7 MiB` | **PASS** |
+| **4K** (`3,929` tok) | `24 / 24` | `1024` | `44.5s` (`88.3 tok/s`) | **`10.7s` (`367.1 tok/s`)** | **`4.16x`** | **`23.57 tok/s`** | `5,472.7 MiB` | **PASS** |
+| **16K** (`15,746` tok) | `3 / 24` | `1024` | `184.7s` (`85.3 tok/s`) | **`60.3s` (`261.1 tok/s`)** | **`3.06x`** | **`6.97 tok/s`** | `5,531.8 MiB` | **PASS** |
+| **32K** (`30,761` tok) | `0 / 24` | `512` | `404.1s` (`76.1 tok/s`) | **`180.3s` (`170.6 tok/s`)** | **`2.24x`** | **`3.56 tok/s`** | `5,543.1 MiB` | **PASS** |
 
-* **Hardware-Agnostic GEMM Probing:** Probes FP16 vs FP32 throughput once per `(gpu, cc, torch, cuda, driver)` stack with a `1.25x` hysteresis threshold (`ELASTIC_PIN_GEMM_DTYPE=auto|fp16|fp32` override). Tensor Core GPUs stay zero-overhead FP16; non-Tensor-Core / cuBLAS-fallback GPUs automatically switch to direct `NF4 -> FP32` + FP32 cuBLAS (falling back to FP16 on OOM).
+* **Hardware-Agnostic GEMM Probing:** Probes FP16 vs FP32 throughput once per `(gpu, cc, torch, cuda, driver)` stack with a `1.25x` hysteresis threshold (`ELASTIC_PIN_GEMM_DTYPE=auto|fp16|fp32` override). Tensor Core GPUs stay zero-overhead FP16; non-Tensor-Core / cuBLAS-fallback GPUs (`0.44` vs `3.01` TFLOPS on TU116) automatically switch to direct `NF4 -> FP32` + FP32 cuBLAS (falling back to FP16 on OOM).
+* **4K Chunk Ablation (`res=0/24`, `4,096` tok):** `chunk=512` `43.35s -> 13.50s` (**`3.21x`**, `303.5 tok/s`); `chunk=1024` `38.72s -> 10.84s` (**`3.57x`**, `377.8 tok/s`); `chunk=2048` `36.01s -> 9.34s` (**`3.86x`**, **`438.6 tok/s`**).
 * **INT8 Fused Flash-Decoding & Auto KV Budgeting:** Reads packed INT8 KV slabs directly in CUDA (`ep_kv_int8_flash_decode_f16`) while overlapping next-layer H2D prefetch, keeping 32K post-decode GPU KV workspace to **`~249 MiB`**.
 
 ```python
@@ -81,6 +84,12 @@ with ElasticKVCache.auto_configure(
     model, max_seq_len=32768, kv_quant="int8", fused_decode=True, headroom_mb=150.0
 ) as kv:
     out = prefill_chunked(model, input_ids, kv, chunk_size=512)
+```
+
+```bash
+# Reproduce v0.9.2 4K-32K NIAH, chunk ablation & README chart
+PYTHONPATH=python python benchmarks/bench_long_context_moe.py
+python scripts/plot_v092_long_context.py
 ```
 
 ## Generic MoE Loader, Shared-Expert Overlap & Fused AWQ (`v0.9.1`)
