@@ -366,3 +366,258 @@ def test_qwen2_chunked_prefill_with_resident_layers():
 
     assert torch.equal(ref_out, ep_out), "Chunked prefill + resident_layers parity mismatch"
     assert st["resident_layers"] == 2 and st["offloaded_layers"] == 2
+
+
+@pytest.mark.parametrize("resident_layers", [0, 2, 4])
+@pytest.mark.parametrize("backend", ["elastic_pin", "cpu_pageable"])
+def test_elastic_kv_cache_int8_resident_hybrid_offload_and_crop_reorder(resident_layers, backend):
+    """Verify INT8 KV quantization across all-offload, hybrid, and all-resident modes + crop/reorder."""
+    _require_cuda()
+    from elastic_pin.kv_cache import ElasticKVCache, has_native_kv_cuda_kernels
+
+    assert has_native_kv_cuda_kernels()
+    device = torch.device("cuda:0")
+    torch.manual_seed(123)
+    num_layers, bsz, n_kv, head_dim = 4, 2, 4, 64
+
+    cache = ElasticKVCache(
+        num_layers=num_layers,
+        max_seq_len=256,
+        resident_layers=resident_layers,
+        backend=backend,
+        kv_quant="int8",
+        gpu_chunk_tokens=64,
+        enable_bg_daemon=False,
+    )
+    try:
+        # Prefill 37 tokens + 5 incremental decode tokens
+        k_hist = [[] for _ in range(num_layers)]
+        v_hist = [[] for _ in range(num_layers)]
+        for step_len in (37, 1, 1, 1, 1, 1):
+            for lidx in range(num_layers):
+                k = torch.randn((bsz, n_kv, step_len, head_dim), dtype=torch.float16, device=device)
+                v = torch.randn((bsz, n_kv, step_len, head_dim), dtype=torch.float16, device=device)
+                k_hist[lidx].append(k)
+                v_hist[lidx].append(v)
+                k_out, v_out = cache.update(k, v, lidx)
+                k_ref = torch.cat(k_hist[lidx], dim=2)
+                v_ref = torch.cat(v_hist[lidx], dim=2)
+                assert k_out.shape == k_ref.shape
+                cos_k = torch.nn.functional.cosine_similarity(
+                    k_out.reshape(-1, head_dim).float(), k_ref.reshape(-1, head_dim).float(), dim=-1
+                ).min().item()
+                cos_v = torch.nn.functional.cosine_similarity(
+                    v_out.reshape(-1, head_dim).float(), v_ref.reshape(-1, head_dim).float(), dim=-1
+                ).min().item()
+                assert cos_k > 0.998, f"layer={lidx} step={step_len} cos_k={cos_k}"
+                assert cos_v > 0.998, f"layer={lidx} step={step_len} cos_v={cos_v}"
+
+        st = cache.stats()
+        assert st["kv_quant"] == "int8"
+        assert st["seq_len"] == 42
+
+        # Crop 5 trailing tokens and verify length
+        cache.crop(-5)
+        assert cache.get_seq_length(0) == 37
+
+        # Reorder batch [1, 0] and verify get_layer_kv matches swapped reference
+        beam_idx = torch.tensor([1, 0], dtype=torch.long, device=device)
+        cache.reorder_cache(beam_idx)
+        for lidx in range(num_layers):
+            k_got, v_got = cache.get_layer_kv(lidx)
+            k_ref = torch.cat(k_hist[lidx], dim=2)[:, :, :37, :].index_select(0, beam_idx)
+            v_ref = torch.cat(v_hist[lidx], dim=2)[:, :, :37, :].index_select(0, beam_idx)
+            assert torch.nn.functional.cosine_similarity(
+                k_got.reshape(-1, head_dim).float(), k_ref.reshape(-1, head_dim).float(), dim=-1
+            ).min().item() > 0.998
+            assert torch.nn.functional.cosine_similarity(
+                v_got.reshape(-1, head_dim).float(), v_ref.reshape(-1, head_dim).float(), dim=-1
+            ).min().item() > 0.998
+    finally:
+        cache.close()
+
+
+def test_prefill_chunked_matches_full_prefill_with_int8_kv():
+    """Verify prefill_chunked(model, ...) matches single-pass forward logits on Qwen2."""
+    _require_cuda()
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from transformers.cache_utils import DynamicCache
+    from elastic_pin.kv_cache import ElasticKVCache, prefill_chunked
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(9)
+    cfg = Qwen2Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+    )
+    model = Qwen2ForCausalLM(cfg).to(device=device, dtype=torch.float16).eval()
+    input_ids = torch.randint(1, 250, (1, 96), device=device)
+
+    with torch.inference_mode():
+        ref_out = model(input_ids=input_ids, cache=DynamicCache(config=cfg), use_cache=True, logits_to_keep=1)
+        kv_int8 = ElasticKVCache(config=cfg, max_seq_len=256, resident_layers=2, kv_quant="int8", gpu_chunk_tokens=64, enable_bg_daemon=False)
+        try:
+            chk_out = prefill_chunked(model, input_ids, kv_int8, chunk_size=32)
+            assert kv_int8.get_seq_length(0) == 96
+            assert chk_out.logits.shape == (1, 1, 256)
+            cos = torch.nn.functional.cosine_similarity(
+                ref_out.logits.reshape(-1).float(), chk_out.logits.reshape(-1).float(), dim=0
+            ).item()
+            assert cos > 0.999, f"Chunked INT8 logits cosine similarity too low: {cos}"
+        finally:
+            kv_int8.close()
+
+
+@pytest.mark.parametrize("resident_layers", [0, 2, 4])
+def test_fused_int8_flash_decode_qwen2_generate_all_modes(resident_layers):
+    """Verify fused Split-K INT8 Flash-Decoding matches DynamicCache in Qwen2ForCausalLM.generate."""
+    _require_cuda()
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from transformers.cache_utils import DynamicCache
+    from elastic_pin.kv_cache import ElasticKVCache, enable_elastic_flash_decode, prefill_chunked
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    cfg = Qwen2Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        max_position_embeddings=512,
+    )
+    model = Qwen2ForCausalLM(cfg).to(device=device, dtype=torch.float16).eval()
+    input_ids = torch.randint(1, 250, (1, 80), device=device)
+
+    with torch.inference_mode():
+        # Reference FP16 DynamicCache greedy 12 tokens
+        ref_cache = DynamicCache(config=cfg)
+        ref_out = model(input_ids=input_ids, cache=ref_cache, use_cache=True, logits_to_keep=1)
+        ref_toks = [int(ref_out.logits[:, -1, :].argmax(dim=-1).item())]
+        ref_logits = [ref_out.logits[:, -1, :].float()]
+        for _ in range(11):
+            nt = torch.tensor([[ref_toks[-1]]], device=device)
+            ref_out = model(input_ids=nt, cache=ref_cache, use_cache=True, logits_to_keep=1)
+            ref_toks.append(int(ref_out.logits[:, -1, :].argmax(dim=-1).item()))
+            ref_logits.append(ref_out.logits[:, -1, :].float())
+
+        # Fused INT8 Flash-Decoding path
+        kv = ElasticKVCache(
+            config=cfg,
+            max_seq_len=256,
+            resident_layers=resident_layers,
+            kv_quant="int8",
+            fused_decode=True,
+            gpu_chunk_tokens=64,
+            enable_bg_daemon=False,
+        )
+        enable_elastic_flash_decode(model, kv)
+        try:
+            out = prefill_chunked(model, input_ids, kv, chunk_size=32)
+            got_toks = [int(out.logits[:, -1, :].argmax(dim=-1).item())]
+            got_logits = [out.logits[:, -1, :].float()]
+            for _ in range(11):
+                nt = torch.tensor([[got_toks[-1]]], device=device)
+                out = model(input_ids=nt, cache=kv, use_cache=True, logits_to_keep=1)
+                got_toks.append(int(out.logits[:, -1, :].argmax(dim=-1).item()))
+                got_logits.append(out.logits[:, -1, :].float())
+
+            # Prove fused kernel actually executed on every decode step (11 steps * 4 layers = 44 calls)
+            assert kv.fused_decode_calls == 11 * 4, f"Expected 44 fused calls, got {kv.fused_decode_calls}"
+            # Verify active_kv was freed once fused decode began
+            assert kv._active_kv is None
+            # Verify logits closely track FP16 reference
+            cos_step0 = torch.nn.functional.cosine_similarity(ref_logits[0].reshape(-1), got_logits[0].reshape(-1), dim=0).item()
+            cos_last = torch.nn.functional.cosine_similarity(ref_logits[-1].reshape(-1), got_logits[-1].reshape(-1), dim=0).item()
+            assert cos_step0 > 0.999
+            assert cos_last > 0.995
+            assert got_toks == ref_toks, f"Greedy mismatch: got={got_toks} vs ref={ref_toks}"
+        finally:
+            kv.close()
+
+
+def test_elastic_kv_auto_configure():
+    """Verify ElasticKVCache.auto_configure sizes resident_layers cleanly and enables fused decode."""
+    _require_cuda()
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from elastic_pin.kv_cache import ElasticKVCache
+
+    cfg = Qwen2Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        max_position_embeddings=512,
+    )
+    model = Qwen2ForCausalLM(cfg).to(device="cuda:0", dtype=torch.float16).eval()
+    kv = ElasticKVCache.auto_configure(
+        model, max_seq_len=256, kv_quant="int8", fused_decode=True, enable_bg_daemon=False
+    )
+    try:
+        assert kv.kv_quant == "int8"
+        assert kv.fused_decode is True
+        assert kv.resident_layers == 4
+        assert model.config._attn_implementation == "elastic_int8"
+    finally:
+        kv.close()
+
+
+def test_elastic_kv_int8_fused_odd_offloaded_layers():
+    """Regression test: odd offloaded layer count must not clobber last layer's slot on wrap-around."""
+    _require_cuda()
+    import torch.nn.functional as F
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, _unpack_kv_int8
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(42)
+    # 4 layers with resident_layers=1 -> 3 offloaded layers (odd!): layer 3 (pos=2, slot=0) wraps to layer 1 (pos=0, slot=0)
+    num_layers, res_layers = 4, 1
+    B, H, D = 1, 8, 128
+    prefill_len = 512
+    scale = D ** -0.5
+
+    kv = ElasticKVCache(
+        num_layers=num_layers,
+        max_seq_len=prefill_len + 16,
+        resident_layers=res_layers,
+        kv_quant="int8",
+        fused_decode=True,
+        gpu_chunk_tokens=prefill_len + 16,
+        enable_bg_daemon=False,
+    )
+    try:
+        # Prefill all 4 layers with distinct distributions per layer
+        for l in range(num_layers):
+            k = torch.randn((B, H, prefill_len, D), dtype=torch.float16, device=device) + float(l + 1) * 0.5
+            v = torch.randn((B, H, prefill_len, D), dtype=torch.float16, device=device) - float(l + 1) * 0.5
+            kv.update(k, v, l)
+
+        # Decode 3 tokens and verify EVERY layer (especially last layer 3) matches unpacked SDPA
+        for _ in range(3):
+            for l in range(num_layers):
+                q = torch.randn((B, H, 1, D), dtype=torch.float16, device=device)
+                k1 = torch.randn((B, H, 1, D), dtype=torch.float16, device=device) + float(l + 1) * 0.5
+                v1 = torch.randn((B, H, 1, D), dtype=torch.float16, device=device) - float(l + 1) * 0.5
+                handle, _ = kv.update(k1, v1, l)
+                assert isinstance(handle, _FusedInt8KVHandle)
+                out_fused = handle.cache._run_fused_int8_decode(q, handle.kv_u8, handle.seq_len, scale, slot=None)
+                tmp = torch.empty((2, B, H, handle.seq_len, D), dtype=torch.float16, device=device)
+                _unpack_kv_int8(
+                    handle.kv_u8[:handle.seq_len], tmp, B, H, D,
+                    handle.cache._kv_scales_off_bytes, handle.cache._token_bytes, dst_offset=0,
+                )
+                out_ref = F.scaled_dot_product_attention(q, tmp[0], tmp[1], scale=scale).transpose(1, 2)
+                handle.mark_consumed()
+                handle._consumed = True
+                max_diff = (out_fused.float() - out_ref.float()).abs().max().item()
+                assert max_diff < 5e-3, f"Layer {l} slot clobbered! max_diff={max_diff:.5f}"
+    finally:
+        kv.close()

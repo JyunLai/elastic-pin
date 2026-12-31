@@ -7,13 +7,352 @@ and double-buffered asynchronous H2D prefetching.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from transformers.cache_utils import Cache, CacheLayerMixin
 
 from ._native import ElasticPinPool, PoolStats
+
+_KV_CUDA_CHECKED = False
+_EP_KV_INT8_PACK_F16 = None
+_EP_KV_INT8_UNPACK_F16 = None
+_EP_KV_INT8_FLASH_DECODE_F16 = None
+_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
+def _current_cuda_stream_ptr(device: torch.device) -> int:
+    if _GET_RAW_STREAM is not None:
+        return int(_GET_RAW_STREAM(device.index if device.index is not None else 0))
+    return int(torch.cuda.current_stream(device).cuda_stream)
+
+
+def _load_kv_cuda_kernels() -> bool:
+    global _KV_CUDA_CHECKED, _EP_KV_INT8_PACK_F16, _EP_KV_INT8_UNPACK_F16, _EP_KV_INT8_FLASH_DECODE_F16
+    if _KV_CUDA_CHECKED:
+        return _EP_KV_INT8_PACK_F16 is not None
+    _KV_CUDA_CHECKED = True
+    if os.environ.get("ELASTIC_PIN_DISABLE_CUDA_KERNELS", "0") == "1":
+        return False
+
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "_lib" / "libelasticpin_kernels.so",
+        here.parent.parent / "build" / "libelasticpin_kernels.so",
+    ]
+    lib_path = None
+    for c in candidates:
+        if c.exists():
+            lib_path = str(c)
+            break
+    if lib_path is None:
+        return False
+    try:
+        lib = ctypes.CDLL(lib_path)
+        fn_pack = lib.ep_kv_int8_pack_f16
+        fn_pack.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+        ]
+        fn_pack.restype = ctypes.c_int
+
+        fn_unpack = lib.ep_kv_int8_unpack_f16
+        fn_unpack.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        fn_unpack.restype = ctypes.c_int
+
+        fn_flash = getattr(lib, "ep_kv_int8_flash_decode_f16", None)
+        if fn_flash is not None:
+            fn_flash.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+            ]
+            fn_flash.restype = ctypes.c_int
+
+        _EP_KV_INT8_PACK_F16 = fn_pack
+        _EP_KV_INT8_UNPACK_F16 = fn_unpack
+        _EP_KV_INT8_FLASH_DECODE_F16 = fn_flash
+        return True
+    except Exception:
+        _EP_KV_INT8_PACK_F16 = None
+        _EP_KV_INT8_UNPACK_F16 = None
+        _EP_KV_INT8_FLASH_DECODE_F16 = None
+        return False
+
+
+def has_native_kv_cuda_kernels() -> bool:
+    return _load_kv_cuda_kernels()
+
+
+def _pack_kv_int8(
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    dst_u8: torch.Tensor,
+    scales_off_bytes: int,
+    token_bytes: int,
+) -> None:
+    """Pack [B, H, N, D] K,V into token-major INT8 records [N, token_bytes] uint8."""
+    bsz, n_heads, seq_len, head_dim = (
+        int(key_states.shape[0]),
+        int(key_states.shape[1]),
+        int(key_states.shape[2]),
+        int(key_states.shape[3]),
+    )
+    if seq_len <= 0:
+        return
+    if key_states.stride(3) != 1:
+        key_states = key_states.contiguous()
+    if value_states.stride(3) != 1:
+        value_states = value_states.contiguous()
+
+    if (
+        key_states.is_cuda
+        and key_states.dtype == torch.float16
+        and value_states.dtype == torch.float16
+        and (head_dim & 3) == 0
+        and (_EP_KV_INT8_PACK_F16 is not None or _load_kv_cuda_kernels())
+    ):
+        ks0 = 0 if bsz == 1 else int(key_states.stride(0))
+        ks1 = 0 if n_heads == 1 else int(key_states.stride(1))
+        ks2 = 0 if seq_len == 1 else int(key_states.stride(2))
+        vs0 = 0 if bsz == 1 else int(value_states.stride(0))
+        vs1 = 0 if n_heads == 1 else int(value_states.stride(1))
+        vs2 = 0 if seq_len == 1 else int(value_states.stride(2))
+        rc = _EP_KV_INT8_PACK_F16(
+            key_states.data_ptr(),
+            value_states.data_ptr(),
+            ks0, ks1, ks2,
+            vs0, vs1, vs2,
+            dst_u8.data_ptr(),
+            bsz, n_heads, seq_len, head_dim,
+            int(scales_off_bytes),
+            int(token_bytes),
+            _current_cuda_stream_ptr(key_states.device),
+        )
+        if rc == 0:
+            return
+
+    # Exact bit-compatible PyTorch fallback (BF16 / non-multiple-of-4 head_dim / no CUDA lib)
+    row_count = 2 * bsz * n_heads
+    data_bytes = row_count * head_dim
+    stacked = torch.stack((key_states, value_states), dim=0)  # [2, B, H, N, D]
+    flat = stacked.permute(3, 0, 1, 2, 4).reshape(seq_len, row_count, head_dim).float()
+    amax = flat.abs().amax(dim=-1, keepdim=True)
+    scales_f16 = (amax * (1.0 / 127.0)).clamp(max=65504.0).to(torch.float16)
+    tiny_mask = (amax > 0.0) & (scales_f16 == 0)
+    if tiny_mask.any():
+        scales_f16 = torch.where(tiny_mask, torch.full_like(scales_f16, 6.103515625e-5), scales_f16)
+    s_f32 = scales_f16.float()
+    inv_s = torch.where(s_f32 > 0.0, 1.0 / s_f32, torch.zeros_like(s_f32))
+    q = (flat * inv_s).round().clamp(-127.0, 127.0).to(torch.int8).view(torch.uint8)
+    dst_u8[:seq_len, :data_bytes].copy_(q.reshape(seq_len, data_bytes))
+    sc_u8 = scales_f16.contiguous().view(torch.uint8).reshape(seq_len, row_count * 2)
+    dst_u8[:seq_len, scales_off_bytes : scales_off_bytes + row_count * 2].copy_(sc_u8)
+
+
+def _unpack_kv_int8(
+    src_u8: torch.Tensor,
+    dst_kv: torch.Tensor,
+    batch_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+    scales_off_bytes: int,
+    token_bytes: int,
+    dst_offset: int = 0,
+) -> None:
+    """Unpack token-major INT8 [N, token_bytes] into dst_kv [2, B, H, cap, D] at dst_offset."""
+    seq_len = int(src_u8.shape[0])
+    if seq_len <= 0:
+        return
+    dst_seq_stride = int(dst_kv.shape[3])
+
+    if (
+        src_u8.is_cuda
+        and dst_kv.is_cuda
+        and dst_kv.dtype == torch.float16
+        and dst_kv.is_contiguous()
+        and (head_dim & 3) == 0
+        and (_EP_KV_INT8_UNPACK_F16 is not None or _load_kv_cuda_kernels())
+    ):
+        rc = _EP_KV_INT8_UNPACK_F16(
+            src_u8.data_ptr(),
+            dst_kv.data_ptr(),
+            int(batch_size),
+            int(num_kv_heads),
+            seq_len,
+            int(head_dim),
+            int(scales_off_bytes),
+            int(token_bytes),
+            dst_seq_stride,
+            int(dst_offset),
+            _current_cuda_stream_ptr(dst_kv.device),
+        )
+        if rc == 0:
+            return
+
+    row_count = 2 * batch_size * num_kv_heads
+    data_bytes = row_count * head_dim
+    q = src_u8[:seq_len, :data_bytes].view(torch.int8).reshape(seq_len, 2, batch_size, num_kv_heads, head_dim).float()
+    sc = (
+        src_u8[:seq_len, scales_off_bytes : scales_off_bytes + row_count * 2]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(seq_len, 2, batch_size, num_kv_heads, 1)
+        .float()
+    )
+    deq = (q * sc).to(dst_kv.dtype).permute(1, 2, 3, 0, 4)
+    dst_kv[:, :, :, dst_offset : dst_offset + seq_len, :].copy_(deq)
+
+
+
+
+class _FusedInt8KVHandle:
+    """Zero-unpack token-major INT8 KV reference passed from ElasticKVCache.update to elastic_int8 attention."""
+
+    __slots__ = ("cache", "layer_idx", "kv_u8", "seq_len", "slot", "_consumed")
+
+    def __init__(
+        self,
+        cache: "ElasticKVCache",
+        layer_idx: int,
+        kv_u8: torch.Tensor,
+        seq_len: int,
+        slot: Optional[int],
+    ) -> None:
+        self.cache = cache
+        self.layer_idx = layer_idx
+        self.kv_u8 = kv_u8
+        self.seq_len = seq_len
+        self.slot = slot
+        self._consumed = False
+
+    def mark_consumed(self) -> None:
+        if not self._consumed and self.slot is not None:
+            self._consumed = True
+            self.cache._record_raw_consume(self.slot)
+
+    def materialize_fp16(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Fallback materialization into FP16 [B, H, S, D] when fused decode cannot be used."""
+        active = self.cache._ensure_active_kv(self.seq_len)
+        _unpack_kv_int8(
+            self.kv_u8[: self.seq_len],
+            active,
+            self.cache._batch_size,
+            self.cache._num_kv_heads,
+            self.cache._head_dim,
+            self.cache._kv_scales_off_bytes,
+            self.cache._token_bytes,
+            dst_offset=0,
+        )
+        self.mark_consumed()
+        return active[0, :, :, : self.seq_len, :], active[1, :, :, : self.seq_len, :]
+
+
+_ELASTIC_ATTN_REGISTERED = False
+
+
+def elastic_int8_attention_forward(
+    module: Any,
+    query: torch.Tensor,
+    key: Any,
+    value: Any,
+    attention_mask: Optional[torch.Tensor],
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs: Any,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """HuggingFace attention_interface using fused Split-K INT8 Flash-Decoding on single-token decode."""
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    if isinstance(key, _FusedInt8KVHandle):
+        handle = key
+        if (
+            query.is_cuda
+            and query.dtype == torch.float16
+            and query.ndim == 4
+            and query.shape[2] == 1
+            and attention_mask is None
+            and dropout == 0.0
+            and not getattr(module, "training", False)
+            and not kwargs.get("output_attentions", False)
+        ):
+            out = handle.cache._run_fused_int8_decode(
+                query,
+                handle.kv_u8,
+                handle.seq_len,
+                float(scaling),
+                slot=handle.slot,
+            )
+            if out is not None:
+                handle._consumed = True
+                return out, None
+        # Fallback to standard SDPA if mask/training/bf16/output_attentions requires FP16 K,V
+        key, value = handle.materialize_fp16()
+
+    sdpa_fn = ALL_ATTENTION_FUNCTIONS["sdpa"]
+    return sdpa_fn(
+        module,
+        query,
+        key,
+        value,
+        attention_mask,
+        scaling=scaling,
+        dropout=dropout,
+        **kwargs,
+    )
+
+
+def register_elastic_attention() -> str:
+    """Register 'elastic_int8' in HuggingFace ALL_ATTENTION_FUNCTIONS and mask registry."""
+    global _ELASTIC_ATTN_REGISTERED
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    if not _ELASTIC_ATTN_REGISTERED or "elastic_int8" not in ALL_ATTENTION_FUNCTIONS:
+        if hasattr(ALL_ATTENTION_FUNCTIONS, "register"):
+            ALL_ATTENTION_FUNCTIONS.register("elastic_int8", elastic_int8_attention_forward)
+        else:
+            ALL_ATTENTION_FUNCTIONS["elastic_int8"] = elastic_int8_attention_forward
+        try:
+            from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+
+            if "sdpa" in ALL_MASK_ATTENTION_FUNCTIONS and "elastic_int8" not in ALL_MASK_ATTENTION_FUNCTIONS:
+                if hasattr(ALL_MASK_ATTENTION_FUNCTIONS, "register"):
+                    ALL_MASK_ATTENTION_FUNCTIONS.register("elastic_int8", ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
+                else:
+                    ALL_MASK_ATTENTION_FUNCTIONS["elastic_int8"] = ALL_MASK_ATTENTION_FUNCTIONS["sdpa"]
+        except Exception:
+            pass
+        _ELASTIC_ATTN_REGISTERED = True
+    return "elastic_int8"
+
+
+def enable_elastic_flash_decode(model: Any, kv_cache: Optional["ElasticKVCache"] = None) -> None:
+    """Enable zero-unpack fused Split-K INT8 Flash-Decoding on a HuggingFace model (and optional ElasticKVCache)."""
+    impl = register_elastic_attention()
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        cfg._attn_implementation = impl
+    # Propagate to any sub-modules holding a separate config reference
+    for mod in model.modules():
+        mcfg = getattr(mod, "config", None)
+        if mcfg is not None and hasattr(mcfg, "_attn_implementation"):
+            mcfg._attn_implementation = impl
+    if kv_cache is not None:
+        kv_cache.fused_decode = True
 
 
 def _align_up(val: int, align: int) -> int:
@@ -121,6 +460,8 @@ class ElasticKVCache(Cache):
         max_seq_len: int = 32768,
         resident_layers: int = 0,
         backend: str = "elastic_pin",
+        kv_quant: str = "none",
+        fused_decode: bool = False,
         gpu_chunk_tokens: int = 2048,
         lookahead: int = 1,
         eviction_policy: str = "cyclic_min",
@@ -133,6 +474,9 @@ class ElasticKVCache(Cache):
     ) -> None:
         if backend not in ("elastic_pin", "cpu_pageable"):
             raise ValueError(f"Unsupported backend={backend!r}; expected 'elastic_pin' or 'cpu_pageable'")
+        kv_quant = str(kv_quant).lower()
+        if kv_quant not in ("none", "int8"):
+            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'none' or 'int8'")
         if config is not None and num_layers is None:
             text_cfg = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
             num_layers = int(getattr(text_cfg, "num_hidden_layers"))
@@ -143,6 +487,8 @@ class ElasticKVCache(Cache):
         self.max_seq_len = int(max_seq_len)
         self.resident_layers = max(0, min(int(resident_layers), self.num_layers))
         self.backend = backend
+        self.kv_quant = kv_quant
+        self.fused_decode = bool(fused_decode)
         self.gpu_chunk_tokens = max(64, int(gpu_chunk_tokens))
         self.lookahead = max(0, int(lookahead))
         self._eviction_policy = eviction_policy
@@ -170,6 +516,7 @@ class ElasticKVCache(Cache):
         self._num_kv_heads: int = 0
         self._head_dim: int = 0
         self._token_bytes: int = 0
+        self._kv_scales_off_bytes: int = 0
         self._layer_stride_bytes: int = 0
         self._slab_size_bytes: int = 2 * 1024 * 1024
 
@@ -186,6 +533,7 @@ class ElasticKVCache(Cache):
         self._raw_slots: List[Optional[torch.Tensor]] = [None, None]
         self._d2h_slots: List[Optional[torch.Tensor]] = [None, None]
         self._active_kv: Optional[torch.Tensor] = None
+        self._flash_ws: Optional[torch.Tensor] = None
 
         # Slot & per-layer GPU synchronization events
         self._h2d_done_events: List[Optional[torch.cuda.Event]] = [None, None]
@@ -201,6 +549,80 @@ class ElasticKVCache(Cache):
         self.d2h_bytes: int = 0
         self.prefetch_hits: int = 0
         self.prefetch_misses: int = 0
+        self.fused_decode_calls: int = 0
+
+    @classmethod
+    def auto_configure(
+        cls,
+        model: Any,
+        *,
+        max_seq_len: int = 8192,
+        kv_quant: str = "int8",
+        fused_decode: bool = True,
+        backend: str = "elastic_pin",
+        batch_size: int = 1,
+        headroom_mb: float = 220.0,
+        gpu_chunk_tokens: Optional[int] = None,
+        enable_bg_daemon: bool = True,
+        device: Optional[torch.device] = None,
+    ) -> "ElasticKVCache":
+        """Auto-size resident_layers from live free VRAM and enable fused Flash-Decoding if requested."""
+        cfg = getattr(model, "config", model)
+        text_cfg = cfg.get_text_config(decoder=True) if hasattr(cfg, "get_text_config") else cfg
+        num_layers = int(getattr(text_cfg, "num_hidden_layers"))
+        num_q_heads = int(getattr(text_cfg, "num_attention_heads"))
+        num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", num_q_heads))
+        head_dim = int(getattr(text_cfg, "head_dim", getattr(text_cfg, "hidden_size") // num_q_heads))
+
+        kv_quant_l = str(kv_quant).lower()
+        if kv_quant_l == "int8":
+            row_count = 2 * int(batch_size) * num_kv_heads
+            scales_off = _align_up(row_count * head_dim, 2)
+            token_bytes = _align_up(scales_off + row_count * 2, 16)
+        else:
+            token_bytes = 2 * int(batch_size) * num_kv_heads * head_dim * 2  # FP16/BF16
+
+        eff_chunk = int(gpu_chunk_tokens) if gpu_chunk_tokens is not None else min(max_seq_len, max(512, _align_up(max_seq_len, 128)))
+        layer_bytes = max_seq_len * token_bytes
+        # Estimate workspace needed during prefill & decode:
+        # INT8 prefill always allocates FP16 _active_kv until fused decode releases it.
+        use_fused = bool(fused_decode and kv_quant_l == "int8")
+        fp16_kv_layer_bytes = 2 * int(batch_size) * num_kv_heads * max_seq_len * head_dim * 2
+        prefill_active_bytes = fp16_kv_layer_bytes if kv_quant_l == "int8" else 0
+        offload_ws_bytes = 2 * layer_bytes + fp16_kv_layer_bytes
+
+        dev = device
+        if dev is None:
+            try:
+                dev = next(model.parameters()).device
+            except Exception:
+                dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+        resident_layers = 0
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            avail_bytes = max(0, free_bytes - int(headroom_mb * 1024 * 1024))
+            # Check if ALL layers fit resident (accounting for INT8 prefill _active_kv)
+            if num_layers * layer_bytes + prefill_active_bytes <= avail_bytes:
+                resident_layers = num_layers
+            else:
+                rem_after_ws = max(0, avail_bytes - offload_ws_bytes)
+                resident_layers = min(num_layers - 1, rem_after_ws // max(layer_bytes, 1))
+
+        cache = cls(
+            config=cfg,
+            max_seq_len=max_seq_len,
+            resident_layers=int(resident_layers),
+            backend=backend,
+            kv_quant=kv_quant_l,
+            fused_decode=use_fused,
+            gpu_chunk_tokens=eff_chunk,
+            enable_bg_daemon=enable_bg_daemon,
+        )
+        if use_fused and hasattr(model, "modules"):
+            enable_elastic_flash_decode(model, cache)
+        return cache
 
     def _allocate_backing(self, key_states: torch.Tensor) -> None:
         if key_states.ndim != 4:
@@ -216,9 +638,16 @@ class ElasticKVCache(Cache):
         self._num_kv_heads = int(key_states.shape[1])
         self._head_dim = int(key_states.shape[3])
 
-        elem_bytes = key_states.element_size()
-        # 2 (K and V) * B * H * D * elem_bytes
-        self._token_bytes = 2 * self._batch_size * self._num_kv_heads * self._head_dim * elem_bytes
+        if self.kv_quant == "int8":
+            row_count = 2 * self._batch_size * self._num_kv_heads
+            data_bytes = row_count * self._head_dim
+            self._kv_scales_off_bytes = _align_up(data_bytes, 2)
+            self._token_bytes = _align_up(self._kv_scales_off_bytes + row_count * 2, 16)
+        else:
+            elem_bytes = key_states.element_size()
+            # 2 (K and V) * B * H * D * elem_bytes
+            self._kv_scales_off_bytes = 0
+            self._token_bytes = 2 * self._batch_size * self._num_kv_heads * self._head_dim * elem_bytes
 
         num_offloaded = len(self._offloaded_layer_ids)
         if num_offloaded > 0:
@@ -250,12 +679,20 @@ class ElasticKVCache(Cache):
                 )
             else:
                 self._layer_stride_bytes = self.max_seq_len * self._token_bytes
-                self._pageable_host = torch.empty(
-                    (num_offloaded, self.max_seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
-                    dtype=self._dtype,
-                    device="cpu",
-                    pin_memory=False,
-                )
+                if self.kv_quant == "int8":
+                    self._pageable_host = torch.empty(
+                        (num_offloaded, self.max_seq_len, self._token_bytes),
+                        dtype=torch.uint8,
+                        device="cpu",
+                        pin_memory=False,
+                    )
+                else:
+                    self._pageable_host = torch.empty(
+                        (num_offloaded, self.max_seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
+                        dtype=self._dtype,
+                        device="cpu",
+                        pin_memory=False,
+                    )
                 self._h2d_stream = torch.cuda.Stream(device=self._device)
                 self._d2h_stream = torch.cuda.Stream(device=self._device)
 
@@ -267,6 +704,18 @@ class ElasticKVCache(Cache):
 
     def _ensure_resident_capacity(self, layer_idx: int, req_len: int) -> torch.Tensor:
         buf = self._resident_bufs.get(layer_idx)
+        if self.kv_quant == "int8":
+            if buf is not None and buf.shape[0] >= req_len:
+                return buf
+            new_cap = min(self.max_seq_len, _align_up(req_len, self.gpu_chunk_tokens))
+            new_buf = torch.empty((new_cap, self._token_bytes), dtype=torch.uint8, device=self._device)
+            if buf is not None:
+                old_len = self.layers[layer_idx]._seq_len
+                if old_len > 0:
+                    new_buf[:old_len].copy_(buf[:old_len])
+            self._resident_bufs[layer_idx] = new_buf
+            return new_buf
+
         if buf is not None and buf.shape[3] >= req_len:
             return buf
         new_cap = min(self.max_seq_len, _align_up(req_len, self.gpu_chunk_tokens))
@@ -286,6 +735,9 @@ class ElasticKVCache(Cache):
         if self._active_kv is not None and self._active_kv.shape[3] >= req_len:
             return self._active_kv
         new_cap = min(self.max_seq_len, _align_up(req_len, self.gpu_chunk_tokens))
+        # Drop old buffer before allocating new_cap to avoid 2x reallocation VRAM spikes
+        self._active_kv = None
+        self._flash_ws = None
         self._active_kv = torch.empty(
             (2, self._batch_size, self._num_kv_heads, new_cap, self._head_dim),
             dtype=self._dtype,
@@ -303,11 +755,16 @@ class ElasticKVCache(Cache):
         if self._raw_consume_events[slot] is not None:
             self._raw_consume_events[slot].synchronize()
         new_cap = min(self.max_seq_len, _align_up(req_len, self.gpu_chunk_tokens))
-        buf = torch.empty(
-            (new_cap, 2, self._batch_size, self._num_kv_heads, self._head_dim),
-            dtype=self._dtype,
-            device=self._device,
-        )
+        buf = None
+        self._raw_slots[slot] = None
+        if self.kv_quant == "int8":
+            buf = torch.empty((new_cap, self._token_bytes), dtype=torch.uint8, device=self._device)
+        else:
+            buf = torch.empty(
+                (new_cap, 2, self._batch_size, self._num_kv_heads, self._head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
         # Ensure h2d_stream waits for any prior compute_stream kernels that freed this
         # recycled CUDACachingAllocator block before issuing H2D DMA into it.
         alloc_ev = torch.cuda.Event()
@@ -324,11 +781,16 @@ class ElasticKVCache(Cache):
         if self._d2h_done_events[slot] is not None:
             self._d2h_done_events[slot].synchronize()
         new_cap = max(req_new_len, 64)
-        buf = torch.empty(
-            (new_cap, 2, self._batch_size, self._num_kv_heads, self._head_dim),
-            dtype=self._dtype,
-            device=self._device,
-        )
+        buf = None
+        self._d2h_slots[slot] = None
+        if self.kv_quant == "int8":
+            buf = torch.empty((new_cap, self._token_bytes), dtype=torch.uint8, device=self._device)
+        else:
+            buf = torch.empty(
+                (new_cap, 2, self._batch_size, self._num_kv_heads, self._head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
         self._d2h_slots[slot] = buf
         return buf
 
@@ -346,7 +808,8 @@ class ElasticKVCache(Cache):
         if d2h_ev is not None:
             self._h2d_stream.wait_event(d2h_ev)
 
-        raw_buf = self._ensure_raw_slot(slot, seq_len)
+        req_raw = min(self.max_seq_len, seq_len + 1) if self.kv_quant == "int8" else seq_len
+        raw_buf = self._ensure_raw_slot(slot, req_raw)
         num_bytes = seq_len * self._token_bytes
 
         if self.backend == "elastic_pin":
@@ -374,12 +837,19 @@ class ElasticKVCache(Cache):
         if num_off <= 1:
             return
         pos = self._offload_pos_of[layer_idx]
+        cur_slot = pos & 1
         next_pos = (pos + 1) % num_off
         next_layer = self._offloaded_layer_ids[next_pos]
         next_slot = next_pos & 1
 
         next_len = self.layers[next_layer]._seq_len
-        if next_len > 0 and self._prefetched_in_slot[next_slot] != (next_layer, next_len):
+        # Never prefetch into cur_slot while layer_idx is still consuming it (occurs on
+        # wrap-around when num_off is odd: pos=num_off-1 and next_pos=0 both map to slot 0).
+        if (
+            next_slot != cur_slot
+            and next_len > 0
+            and self._prefetched_in_slot[next_slot] != (next_layer, next_len)
+        ):
             self._issue_h2d_layer(next_layer, next_slot)
 
         # Lookahead host slab pre-pinning (re-pins MADV_PAGEOUT slabs ahead of H2D)
@@ -392,6 +862,75 @@ class ElasticKVCache(Cache):
                         self._layer_byte_offset(la_layer),
                         la_len * self._token_bytes,
                     )
+
+    def _can_use_fused_decode(self, new_len: int) -> bool:
+        return (
+            self.fused_decode
+            and self.kv_quant == "int8"
+            and new_len == 1
+            and self._dtype == torch.float16
+            and (self._head_dim & 3) == 0
+            and self._head_dim <= 256
+            and (_EP_KV_INT8_FLASH_DECODE_F16 is not None or _load_kv_cuda_kernels())
+        )
+
+    def _record_raw_consume(self, slot: int) -> None:
+        consume_ev = torch.cuda.Event()
+        consume_ev.record(torch.cuda.current_stream(self._device))
+        self._raw_consume_events[slot] = consume_ev
+
+    def _run_fused_int8_decode(
+        self,
+        query: torch.Tensor,
+        kv_u8: torch.Tensor,
+        seq_len: int,
+        softmax_scale: float,
+        slot: Optional[int] = None,
+    ) -> Optional[torch.Tensor]:
+        if _EP_KV_INT8_FLASH_DECODE_F16 is None and not _load_kv_cuda_kernels():
+            return None
+        if query.stride(3) != 1:
+            query = query.contiguous()
+        bsz, n_q_heads, _, head_dim = (
+            int(query.shape[0]),
+            int(query.shape[1]),
+            int(query.shape[2]),
+            int(query.shape[3]),
+        )
+        if bsz != self._batch_size or head_dim != self._head_dim or (n_q_heads % self._num_kv_heads) != 0:
+            return None
+        max_splits = 64
+        ws_elems = bsz * n_q_heads * max_splits * (head_dim + 2)
+        if self._flash_ws is None or self._flash_ws.numel() < ws_elems:
+            self._flash_ws = torch.empty((ws_elems,), dtype=torch.float32, device=self._device)
+        out = torch.empty((bsz, n_q_heads, 1, head_dim), dtype=torch.float16, device=self._device)
+        q_sb = 0 if bsz == 1 else int(query.stride(0))
+        q_sh = 0 if n_q_heads == 1 else int(query.stride(1))
+        rc = _EP_KV_INT8_FLASH_DECODE_F16(
+            query.data_ptr(),
+            q_sb,
+            q_sh,
+            kv_u8.data_ptr(),
+            out.data_ptr(),
+            self._flash_ws.data_ptr(),
+            bsz,
+            n_q_heads,
+            self._num_kv_heads,
+            int(seq_len),
+            head_dim,
+            int(self._kv_scales_off_bytes),
+            int(self._token_bytes),
+            float(softmax_scale),
+            max_splits,
+            _current_cuda_stream_ptr(self._device),
+        )
+        if rc != 0:
+            return None
+        if slot is not None:
+            self._record_raw_consume(slot)
+        self.fused_decode_calls += 1
+        # HF attention_interface returns [B, q_len=1, H_q, D] (zero-copy view for q_len=1)
+        return out.view(bsz, 1, n_q_heads, head_dim)
 
     def _update_layer(
         self,
@@ -428,14 +967,64 @@ class ElasticKVCache(Cache):
                 f"total_len={total_len} > max_seq_len={self.max_seq_len}"
             )
 
+        use_fused = self._can_use_fused_decode(new_len)
+        if use_fused and self._active_kv is not None:
+            # Release prefill FP16 active_kv scratch once fused INT8 decode begins
+            self._active_kv = None
+
         # Fast path: GPU-resident layer
         if layer_idx < self.resident_layers:
             buf = self._ensure_resident_capacity(layer_idx, total_len)
-            buf[0, :, :, old_len:total_len, :].copy_(key_states)
-            buf[1, :, :, old_len:total_len, :].copy_(value_states)
-            layer._seq_len = total_len
-            k_out = buf[0, :, :, :total_len, :]
-            v_out = buf[1, :, :, :total_len, :]
+            if self.kv_quant == "int8":
+                if use_fused:
+                    _pack_kv_int8(
+                        key_states,
+                        value_states,
+                        buf[old_len:total_len],
+                        self._kv_scales_off_bytes,
+                        self._token_bytes,
+                    )
+                    layer._seq_len = total_len
+                    if (
+                        layer_idx == self.resident_layers - 1
+                        and self._offloaded_layer_ids
+                        and self.layers[self._offloaded_layer_ids[0]]._seq_len > 0
+                    ):
+                        first_off = self._offloaded_layer_ids[0]
+                        if self._prefetched_in_slot[0] != (first_off, self.layers[first_off]._seq_len):
+                            self._issue_h2d_layer(first_off, 0)
+                    return _FusedInt8KVHandle(self, layer_idx, buf[:total_len], total_len, slot=None), None
+
+                active = self._ensure_active_kv(total_len)
+                if old_len > 0:
+                    _unpack_kv_int8(
+                        buf[:old_len],
+                        active,
+                        self._batch_size,
+                        self._num_kv_heads,
+                        self._head_dim,
+                        self._kv_scales_off_bytes,
+                        self._token_bytes,
+                        dst_offset=0,
+                    )
+                active[0, :, :, old_len:total_len, :].copy_(key_states)
+                active[1, :, :, old_len:total_len, :].copy_(value_states)
+                _pack_kv_int8(
+                    key_states,
+                    value_states,
+                    buf[old_len:total_len],
+                    self._kv_scales_off_bytes,
+                    self._token_bytes,
+                )
+                layer._seq_len = total_len
+                k_out = active[0, :, :, :total_len, :]
+                v_out = active[1, :, :, :total_len, :]
+            else:
+                buf[0, :, :, old_len:total_len, :].copy_(key_states)
+                buf[1, :, :, old_len:total_len, :].copy_(value_states)
+                layer._seq_len = total_len
+                k_out = buf[0, :, :, :total_len, :]
+                v_out = buf[1, :, :, :total_len, :]
             # If the last resident layer finishes, kick off H2D for the first offloaded layer
             if (
                 layer_idx == self.resident_layers - 1
@@ -464,13 +1053,82 @@ class ElasticKVCache(Cache):
             # Consume prefetch tag so stale state is never reused
             self._prefetched_in_slot[slot] = None
 
+        # 2a. Zero-unpack fused INT8 decode path for offloaded layers
+        if use_fused:
+            if old_len > 0:
+                raw_buf = self._raw_slots[slot]
+                assert raw_buf is not None
+                if raw_buf.shape[0] < total_len:
+                    # Fallback safety if raw_buf lacked +1 headroom
+                    new_cap = min(self.max_seq_len, _align_up(total_len, self.gpu_chunk_tokens))
+                    grown = torch.empty((new_cap, self._token_bytes), dtype=torch.uint8, device=self._device)
+                    grown[:old_len].copy_(raw_buf[:old_len])
+                    self._raw_slots[slot] = grown
+                    raw_buf = grown
+            else:
+                raw_buf = self._ensure_raw_slot(slot, total_len)
+
+            # Pack the 1 appended token directly into raw_buf[old_len:total_len]
+            _pack_kv_int8(
+                key_states,
+                value_states,
+                raw_buf[old_len:total_len],
+                self._kv_scales_off_bytes,
+                self._token_bytes,
+            )
+
+            # Schedule incremental D2H write for ONLY the 1 appended token via d2h_buf
+            if self._d2h_done_events[slot] is not None:
+                compute_stream.wait_event(self._d2h_done_events[slot])
+            d2h_buf = self._ensure_d2h_slot(slot, 1)
+            d2h_buf[:1].copy_(raw_buf[old_len:total_len])
+            pack_ev = torch.cuda.Event()
+            pack_ev.record(compute_stream)
+
+            self._d2h_stream.wait_event(pack_ev)
+            d2h_bytes = self._token_bytes
+            if self.backend == "elastic_pin":
+                assert self.pool is not None
+                dst_byte_off = self._layer_byte_offset(layer_idx) + old_len * self._token_bytes
+                self.pool.copy_from_device_async(
+                    dst_byte_off,
+                    d2h_bytes,
+                    int(d2h_buf.data_ptr()),
+                    int(self.pool.d2h_stream_ptr),
+                )
+            else:
+                with torch.cuda.stream(self._d2h_stream):
+                    self._pageable_host[pos, old_len:total_len].copy_(d2h_buf[:1], non_blocking=False)
+            self.d2h_bytes += d2h_bytes
+            done_ev = torch.cuda.Event()
+            done_ev.record(self._d2h_stream)
+            self._d2h_done_events[slot] = done_ev
+            self._layer_d2h_events[layer_idx] = done_ev
+
+            layer._seq_len = total_len
+            # Prefetch next layer into opposite slot (1 - slot) while Flash-Decoding reads raw_buf[slot]
+            self._schedule_prefetch_after(layer_idx)
+            return _FusedInt8KVHandle(self, layer_idx, raw_buf[:total_len], total_len, slot=slot), None
+
         # 2. Assemble contiguous [B, H, total_len, D] in active_kv on compute_stream
         active = self._ensure_active_kv(total_len)
         if old_len > 0:
             raw_buf = self._raw_slots[slot]
             assert raw_buf is not None
-            # raw_buf[:old_len] is [old_len, 2, B, H, D] -> permute to [2, B, H, old_len, D]
-            active[:, :, :, :old_len, :].copy_(raw_buf[:old_len].permute(1, 2, 3, 0, 4))
+            if self.kv_quant == "int8":
+                _unpack_kv_int8(
+                    raw_buf[:old_len],
+                    active,
+                    self._batch_size,
+                    self._num_kv_heads,
+                    self._head_dim,
+                    self._kv_scales_off_bytes,
+                    self._token_bytes,
+                    dst_offset=0,
+                )
+            else:
+                # raw_buf[:old_len] is [old_len, 2, B, H, D] -> permute to [2, B, H, old_len, D]
+                active[:, :, :, :old_len, :].copy_(raw_buf[:old_len].permute(1, 2, 3, 0, 4))
             consume_ev = torch.cuda.Event()
             consume_ev.record(compute_stream)
             self._raw_consume_events[slot] = consume_ev
@@ -483,9 +1141,18 @@ class ElasticKVCache(Cache):
             if self._d2h_done_events[slot] is not None:
                 compute_stream.wait_event(self._d2h_done_events[slot])
             d2h_buf = self._ensure_d2h_slot(slot, new_len)
-            # Pack [B, H, new_len, D] -> [new_len, 2, B, H, D]
-            d2h_buf[:new_len, 0].copy_(key_states.permute(2, 0, 1, 3))
-            d2h_buf[:new_len, 1].copy_(value_states.permute(2, 0, 1, 3))
+            if self.kv_quant == "int8":
+                _pack_kv_int8(
+                    key_states,
+                    value_states,
+                    d2h_buf[:new_len],
+                    self._kv_scales_off_bytes,
+                    self._token_bytes,
+                )
+            else:
+                # Pack [B, H, new_len, D] -> [new_len, 2, B, H, D]
+                d2h_buf[:new_len, 0].copy_(key_states.permute(2, 0, 1, 3))
+                d2h_buf[:new_len, 1].copy_(value_states.permute(2, 0, 1, 3))
             pack_ev = torch.cuda.Event()
             pack_ev.record(compute_stream)
 
@@ -538,7 +1205,13 @@ class ElasticKVCache(Cache):
         if layer_idx < self.resident_layers:
             buf = self._resident_bufs[layer_idx]
             idx = beam_idx.to(self._device)
-            buf[:, :, :, :seq_len, :] = buf[:, :, :, :seq_len, :].index_select(1, idx)
+            if self.kv_quant == "int8":
+                k, v = self.get_layer_kv(layer_idx)
+                k = k.index_select(0, idx)
+                v = v.index_select(0, idx)
+                _pack_kv_int8(k, v, buf[:seq_len], self._kv_scales_off_bytes, self._token_bytes)
+            else:
+                buf[:, :, :, :seq_len, :] = buf[:, :, :, :seq_len, :].index_select(1, idx)
             return
 
         # Reorder offloaded layer via GPU roundtrip
@@ -546,13 +1219,17 @@ class ElasticKVCache(Cache):
         idx = beam_idx.to(self._device)
         k = k.index_select(0, idx)
         v = v.index_select(0, idx)
-        packed = torch.empty(
-            (seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
-            dtype=self._dtype,
-            device=self._device,
-        )
-        packed[:, 0].copy_(k.permute(2, 0, 1, 3))
-        packed[:, 1].copy_(v.permute(2, 0, 1, 3))
+        if self.kv_quant == "int8":
+            packed = torch.empty((seq_len, self._token_bytes), dtype=torch.uint8, device=self._device)
+            _pack_kv_int8(k, v, packed, self._kv_scales_off_bytes, self._token_bytes)
+        else:
+            packed = torch.empty(
+                (seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
+            packed[:, 0].copy_(k.permute(2, 0, 1, 3))
+            packed[:, 1].copy_(v.permute(2, 0, 1, 3))
         torch.cuda.current_stream(self._device).synchronize()
         if self.backend == "elastic_pin":
             assert self.pool is not None
@@ -580,15 +1257,35 @@ class ElasticKVCache(Cache):
             return empty, empty
         if layer_idx < self.resident_layers:
             buf = self._resident_bufs[layer_idx]
+            if self.kv_quant == "int8":
+                out_kv = torch.empty(
+                    (2, self._batch_size, self._num_kv_heads, seq_len, self._head_dim),
+                    dtype=self._dtype,
+                    device=self._device,
+                )
+                _unpack_kv_int8(
+                    buf[:seq_len],
+                    out_kv,
+                    self._batch_size,
+                    self._num_kv_heads,
+                    self._head_dim,
+                    self._kv_scales_off_bytes,
+                    self._token_bytes,
+                    dst_offset=0,
+                )
+                return out_kv[0], out_kv[1]
             return (
                 buf[0, :, :, :seq_len, :].clone(),
                 buf[1, :, :, :seq_len, :].clone(),
             )
-        tmp = torch.empty(
-            (seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
-            dtype=self._dtype,
-            device=self._device,
-        )
+        if self.kv_quant == "int8":
+            tmp = torch.empty((seq_len, self._token_bytes), dtype=torch.uint8, device=self._device)
+        else:
+            tmp = torch.empty(
+                (seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
         alloc_ev = torch.cuda.Event()
         alloc_ev.record(torch.cuda.current_stream(self._device))
         self._h2d_stream.wait_event(alloc_ev)
@@ -605,6 +1302,23 @@ class ElasticKVCache(Cache):
         else:
             pos = self._offload_pos_of[layer_idx]
             tmp.copy_(self._pageable_host[pos, :seq_len])
+        if self.kv_quant == "int8":
+            out_kv = torch.empty(
+                (2, self._batch_size, self._num_kv_heads, seq_len, self._head_dim),
+                dtype=self._dtype,
+                device=self._device,
+            )
+            _unpack_kv_int8(
+                tmp,
+                out_kv,
+                self._batch_size,
+                self._num_kv_heads,
+                self._head_dim,
+                self._kv_scales_off_bytes,
+                self._token_bytes,
+                dst_offset=0,
+            )
+            return out_kv[0], out_kv[1]
         return (
             tmp[:, 0].permute(1, 2, 0, 3).contiguous(),
             tmp[:, 1].permute(1, 2, 0, 3).contiguous(),
@@ -646,6 +1360,8 @@ class ElasticKVCache(Cache):
             total += b.numel() * b.element_size()
         if self._active_kv is not None:
             total += self._active_kv.numel() * self._active_kv.element_size()
+        if self._flash_ws is not None:
+            total += self._flash_ws.numel() * self._flash_ws.element_size()
         for b in self._raw_slots:
             if b is not None:
                 total += b.numel() * b.element_size()
@@ -669,6 +1385,9 @@ class ElasticKVCache(Cache):
         total_pref = self.prefetch_hits + self.prefetch_misses
         out: Dict[str, Any] = {
             "backend": self.backend,
+            "kv_quant": self.kv_quant,
+            "fused_decode": self.fused_decode,
+            "fused_decode_calls": self.fused_decode_calls,
             "num_layers": self.num_layers,
             "resident_layers": self.resident_layers,
             "offloaded_layers": len(self._offloaded_layer_ids),
@@ -722,3 +1441,52 @@ class ElasticKVCache(Cache):
             self.close()
         except Exception:
             pass
+
+
+def prefill_chunked(
+    model: Any,
+    input_ids: torch.Tensor,
+    cache: Any,
+    *,
+    chunk_size: int = 512,
+    attention_mask: Optional[torch.Tensor] = None,
+) -> Any:
+    """Memory-bounded chunked prefill that skips lm_head on intermediate chunks.
+
+    Avoids materializing full-sequence [B, S, vocab_size] logits (which alone exceeds
+    590 MiB at S=2048 on Qwen's 152K vocabulary) and passes `logits_to_keep=1` on the
+    final chunk so only the next-token logits are computed.
+    """
+    seq_len = int(input_ids.shape[1])
+    if seq_len <= 0:
+        raise ValueError("input_ids must be non-empty")
+    eff_chunk = max(1, int(chunk_size))
+    base_model = getattr(model, "model", None)
+
+    if seq_len <= eff_chunk:
+        kwargs: Dict[str, Any] = {"input_ids": input_ids, "cache": cache, "use_cache": True, "logits_to_keep": 1}
+        if attention_mask is not None:
+            kwargs["attention_mask"] = attention_mask
+        return model(**kwargs)
+
+    out = None
+    for start in range(0, seq_len, eff_chunk):
+        end = min(start + eff_chunk, seq_len)
+        chunk_ids = input_ids[:, start:end]
+        mask_slice = attention_mask[:, :end] if attention_mask is not None else None
+        if end < seq_len and base_model is not None:
+            kw_mid: Dict[str, Any] = {"input_ids": chunk_ids, "cache": cache, "use_cache": True}
+            if mask_slice is not None:
+                kw_mid["attention_mask"] = mask_slice
+            _ = base_model(**kw_mid)
+        else:
+            kw_last: Dict[str, Any] = {
+                "input_ids": chunk_ids,
+                "cache": cache,
+                "use_cache": True,
+                "logits_to_keep": 1,
+            }
+            if mask_slice is not None:
+                kw_last["attention_mask"] = mask_slice
+            out = model(**kw_last)
+    return out
