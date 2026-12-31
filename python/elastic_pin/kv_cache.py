@@ -22,6 +22,9 @@ _KV_CUDA_CHECKED = False
 _EP_KV_INT8_PACK_F16 = None
 _EP_KV_INT8_UNPACK_F16 = None
 _EP_KV_INT8_FLASH_DECODE_F16 = None
+_EP_KV_INT4_PACK_F16 = None
+_EP_KV_INT4_UNPACK_F16 = None
+_EP_KV_INT4_FLASH_DECODE_F16 = None
 _GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
@@ -33,6 +36,7 @@ def _current_cuda_stream_ptr(device: torch.device) -> int:
 
 def _load_kv_cuda_kernels() -> bool:
     global _KV_CUDA_CHECKED, _EP_KV_INT8_PACK_F16, _EP_KV_INT8_UNPACK_F16, _EP_KV_INT8_FLASH_DECODE_F16
+    global _EP_KV_INT4_PACK_F16, _EP_KV_INT4_UNPACK_F16, _EP_KV_INT4_FLASH_DECODE_F16
     if _KV_CUDA_CHECKED:
         return _EP_KV_INT8_PACK_F16 is not None
     _KV_CUDA_CHECKED = True
@@ -83,14 +87,52 @@ def _load_kv_cuda_kernels() -> bool:
             ]
             fn_flash.restype = ctypes.c_int
 
+        fn_pack4 = getattr(lib, "ep_kv_int4_pack_f16", None)
+        if fn_pack4 is not None:
+            fn_pack4.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+            ]
+            fn_pack4.restype = ctypes.c_int
+
+        fn_unpack4 = getattr(lib, "ep_kv_int4_unpack_f16", None)
+        if fn_unpack4 is not None:
+            fn_unpack4.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+            ]
+            fn_unpack4.restype = ctypes.c_int
+
+        fn_flash4 = getattr(lib, "ep_kv_int4_flash_decode_f16", None)
+        if fn_flash4 is not None:
+            fn_flash4.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+            ]
+            fn_flash4.restype = ctypes.c_int
+
         _EP_KV_INT8_PACK_F16 = fn_pack
         _EP_KV_INT8_UNPACK_F16 = fn_unpack
         _EP_KV_INT8_FLASH_DECODE_F16 = fn_flash
+        _EP_KV_INT4_PACK_F16 = fn_pack4
+        _EP_KV_INT4_UNPACK_F16 = fn_unpack4
+        _EP_KV_INT4_FLASH_DECODE_F16 = fn_flash4
         return True
     except Exception:
         _EP_KV_INT8_PACK_F16 = None
         _EP_KV_INT8_UNPACK_F16 = None
         _EP_KV_INT8_FLASH_DECODE_F16 = None
+        _EP_KV_INT4_PACK_F16 = None
+        _EP_KV_INT4_UNPACK_F16 = None
+        _EP_KV_INT4_FLASH_DECODE_F16 = None
         return False
 
 
@@ -220,6 +262,152 @@ def _unpack_kv_int8(
 
 
 
+
+def _pack_kv_int4(
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    dst_u8: torch.Tensor,
+    params_off_bytes: int,
+    token_bytes: int,
+    group_size: int = 64,
+) -> None:
+    """Pack [B, H, N, D] K,V into token-major asymmetric INT4 records [N, token_bytes] uint8."""
+    bsz, n_heads, seq_len, head_dim = (
+        int(key_states.shape[0]),
+        int(key_states.shape[1]),
+        int(key_states.shape[2]),
+        int(key_states.shape[3]),
+    )
+    if seq_len <= 0:
+        return
+
+    if (
+        key_states.is_cuda
+        and value_states.is_cuda
+        and dst_u8.is_cuda
+        and key_states.dtype == torch.float16
+        and value_states.dtype == torch.float16
+        and group_size in (32, 64)
+        and (head_dim % group_size) == 0
+        and (_EP_KV_INT4_PACK_F16 is not None or _load_kv_cuda_kernels())
+        and _EP_KV_INT4_PACK_F16 is not None
+    ):
+        k_src = key_states if (key_states.stride(3) == 1 and (key_states.stride(0) & 1) == 0 and (key_states.stride(1) & 1) == 0 and (key_states.stride(2) & 1) == 0) else key_states.contiguous()
+        v_src = value_states if (value_states.stride(3) == 1 and (value_states.stride(0) & 1) == 0 and (value_states.stride(1) & 1) == 0 and (value_states.stride(2) & 1) == 0) else value_states.contiguous()
+        rc = _EP_KV_INT4_PACK_F16(
+            k_src.data_ptr(),
+            v_src.data_ptr(),
+            int(k_src.stride(0)),
+            int(k_src.stride(1)),
+            int(k_src.stride(2)),
+            int(v_src.stride(0)),
+            int(v_src.stride(1)),
+            int(v_src.stride(2)),
+            dst_u8.data_ptr(),
+            bsz,
+            n_heads,
+            seq_len,
+            head_dim,
+            int(group_size),
+            int(params_off_bytes),
+            int(token_bytes),
+            _current_cuda_stream_ptr(dst_u8.device),
+        )
+        if rc == 0:
+            return
+
+    # PyTorch fallback (CPU, bf16, or custom shapes)
+    row_count = 2 * bsz * n_heads
+    groups_per_row = head_dim // group_size
+    data_bytes = row_count * (head_dim // 2)
+    param_bytes = row_count * groups_per_row * 4
+
+    kv = torch.stack((key_states, value_states), dim=0)  # [2, B, H, N, D]
+    flat = kv.permute(3, 0, 1, 2, 4).reshape(seq_len, row_count, groups_per_row, group_size).float()
+    gmin_h = flat.amin(dim=-1).to(torch.float16)
+    gmin_f = gmin_h.float()
+    gmax_f = flat.amax(dim=-1)
+    rng = (gmax_f - gmin_f).clamp(min=0.0)
+    s_raw = (rng / 15.0).clamp(max=65504.0)
+    s_h = s_raw.to(torch.float16)
+    tiny = (rng > 0.0) & (s_h == 0)
+    if tiny.any():
+        s_h = torch.where(tiny, torch.full_like(s_h, 6e-8), s_h)
+    s_f = s_h.float()
+    inv_s = torch.where(s_f > 0.0, 1.0 / s_f, torch.zeros_like(s_f))
+    q = torch.round((flat - gmin_f.unsqueeze(-1)) * inv_s.unsqueeze(-1)).clamp(0.0, 15.0).to(torch.uint8)
+    q_pairs = q.reshape(seq_len, row_count, head_dim // 2, 2)
+    packed = (q_pairs[..., 0] | (q_pairs[..., 1] << 4)).reshape(seq_len, data_bytes)
+    params_u8 = torch.stack((s_h, gmin_h), dim=-1).contiguous().view(torch.uint8).reshape(seq_len, param_bytes)
+
+    dst_u8[:seq_len, :data_bytes].copy_(packed)
+    dst_u8[:seq_len, params_off_bytes : params_off_bytes + param_bytes].copy_(params_u8)
+
+
+def _unpack_kv_int4(
+    src_u8: torch.Tensor,
+    dst_kv: torch.Tensor,
+    batch_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+    params_off_bytes: int,
+    token_bytes: int,
+    dst_offset: int = 0,
+    group_size: int = 64,
+) -> None:
+    """Unpack token-major INT4 records [N, token_bytes] into dst_kv [2, B, H, S_cap, D]."""
+    seq_len = int(src_u8.shape[0])
+    if seq_len <= 0:
+        return
+    dst_seq_stride = int(dst_kv.shape[3])
+
+    if (
+        src_u8.is_cuda
+        and dst_kv.is_cuda
+        and dst_kv.dtype == torch.float16
+        and dst_kv.is_contiguous()
+        and group_size in (32, 64)
+        and (head_dim % group_size) == 0
+        and (_EP_KV_INT4_UNPACK_F16 is not None or _load_kv_cuda_kernels())
+        and _EP_KV_INT4_UNPACK_F16 is not None
+    ):
+        rc = _EP_KV_INT4_UNPACK_F16(
+            src_u8.data_ptr(),
+            dst_kv.data_ptr(),
+            batch_size,
+            num_kv_heads,
+            seq_len,
+            head_dim,
+            int(group_size),
+            int(params_off_bytes),
+            int(token_bytes),
+            dst_seq_stride,
+            int(dst_offset),
+            _current_cuda_stream_ptr(dst_kv.device),
+        )
+        if rc == 0:
+            return
+
+    row_count = 2 * batch_size * num_kv_heads
+    groups_per_row = head_dim // group_size
+    data_bytes = row_count * (head_dim // 2)
+    param_bytes = row_count * groups_per_row * 4
+
+    packed = src_u8[:seq_len, :data_bytes].reshape(seq_len, 2, batch_size, num_kv_heads, head_dim // 2)
+    q0 = (packed & 0x0F).float()
+    q1 = ((packed >> 4) & 0x0F).float()
+    q = torch.stack((q0, q1), dim=-1).reshape(seq_len, 2, batch_size, num_kv_heads, groups_per_row, group_size)
+    params = (
+        src_u8[:seq_len, params_off_bytes : params_off_bytes + param_bytes]
+        .contiguous()
+        .view(torch.float16)
+        .reshape(seq_len, 2, batch_size, num_kv_heads, groups_per_row, 2)
+        .float()
+    )
+    val = (q * params[..., 0:1] + params[..., 1:2]).reshape(seq_len, 2, batch_size, num_kv_heads, head_dim)
+    dst_kv[:, :, :, dst_offset : dst_offset + seq_len, :].copy_(val.permute(1, 2, 3, 0, 4).to(dst_kv.dtype))
+
+
 class _FusedInt8KVHandle:
     """Zero-unpack token-major INT8 KV reference passed from ElasticKVCache.update to elastic_int8 attention."""
 
@@ -248,16 +436,7 @@ class _FusedInt8KVHandle:
     def materialize_fp16(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fallback materialization into FP16 [B, H, S, D] when fused decode cannot be used."""
         active = self.cache._ensure_active_kv(self.seq_len)
-        _unpack_kv_int8(
-            self.kv_u8[: self.seq_len],
-            active,
-            self.cache._batch_size,
-            self.cache._num_kv_heads,
-            self.cache._head_dim,
-            self.cache._kv_scales_off_bytes,
-            self.cache._token_bytes,
-            dst_offset=0,
-        )
+        self.cache._unpack_kv_quant(self.kv_u8[: self.seq_len], active, dst_offset=0)
         self.mark_consumed()
         return active[0, :, :, : self.seq_len, :], active[1, :, :, : self.seq_len, :]
 
@@ -461,6 +640,7 @@ class ElasticKVCache(Cache):
         resident_layers: int = 0,
         backend: str = "elastic_pin",
         kv_quant: str = "none",
+        kv_group_size: int = 64,
         fused_decode: bool = False,
         gpu_chunk_tokens: int = 2048,
         lookahead: int = 1,
@@ -475,8 +655,11 @@ class ElasticKVCache(Cache):
         if backend not in ("elastic_pin", "cpu_pageable"):
             raise ValueError(f"Unsupported backend={backend!r}; expected 'elastic_pin' or 'cpu_pageable'")
         kv_quant = str(kv_quant).lower()
-        if kv_quant not in ("none", "int8"):
-            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'none' or 'int8'")
+        if kv_quant not in ("none", "int8", "int4"):
+            raise ValueError(f"Unsupported kv_quant={kv_quant!r}; expected 'none', 'int8', or 'int4'")
+        kv_group_size = int(kv_group_size)
+        if kv_quant == "int4" and kv_group_size not in (32, 64):
+            raise ValueError(f"Unsupported kv_group_size={kv_group_size}; expected 32 or 64 for int4")
         if config is not None and num_layers is None:
             text_cfg = config.get_text_config(decoder=True) if hasattr(config, "get_text_config") else config
             num_layers = int(getattr(text_cfg, "num_hidden_layers"))
@@ -488,6 +671,7 @@ class ElasticKVCache(Cache):
         self.resident_layers = max(0, min(int(resident_layers), self.num_layers))
         self.backend = backend
         self.kv_quant = kv_quant
+        self.kv_group_size = kv_group_size
         self.fused_decode = bool(fused_decode)
         self.gpu_chunk_tokens = max(64, int(gpu_chunk_tokens))
         self.lookahead = max(0, int(lookahead))
@@ -558,6 +742,7 @@ class ElasticKVCache(Cache):
         *,
         max_seq_len: int = 8192,
         kv_quant: str = "int8",
+        kv_group_size: int = 64,
         fused_decode: bool = True,
         backend: str = "elastic_pin",
         batch_size: int = 1,
@@ -575,7 +760,14 @@ class ElasticKVCache(Cache):
         head_dim = int(getattr(text_cfg, "head_dim", getattr(text_cfg, "hidden_size") // num_q_heads))
 
         kv_quant_l = str(kv_quant).lower()
-        if kv_quant_l == "int8":
+        if kv_quant_l == "int4":
+            if int(kv_group_size) not in (32, 64) or (head_dim % int(kv_group_size)) != 0:
+                raise ValueError(f"kv_group_size={kv_group_size} incompatible with head_dim={head_dim}")
+            row_count = 2 * int(batch_size) * num_kv_heads
+            groups_per_row = head_dim // int(kv_group_size)
+            scales_off = _align_up(row_count * (head_dim // 2), 4)
+            token_bytes = _align_up(scales_off + row_count * groups_per_row * 4, 16)
+        elif kv_quant_l == "int8":
             row_count = 2 * int(batch_size) * num_kv_heads
             scales_off = _align_up(row_count * head_dim, 2)
             token_bytes = _align_up(scales_off + row_count * 2, 16)
@@ -585,10 +777,10 @@ class ElasticKVCache(Cache):
         eff_chunk = int(gpu_chunk_tokens) if gpu_chunk_tokens is not None else min(max_seq_len, max(512, _align_up(max_seq_len, 128)))
         layer_bytes = max_seq_len * token_bytes
         # Estimate workspace needed during prefill & decode:
-        # INT8 prefill always allocates FP16 _active_kv until fused decode releases it.
-        use_fused = bool(fused_decode and kv_quant_l == "int8")
+        # Quantized prefill allocates FP16 _active_kv until fused decode releases it.
+        use_fused = bool(fused_decode and kv_quant_l in ("int8", "int4"))
         fp16_kv_layer_bytes = 2 * int(batch_size) * num_kv_heads * max_seq_len * head_dim * 2
-        prefill_active_bytes = fp16_kv_layer_bytes if kv_quant_l == "int8" else 0
+        prefill_active_bytes = fp16_kv_layer_bytes if kv_quant_l in ("int8", "int4") else 0
         offload_ws_bytes = 2 * layer_bytes + fp16_kv_layer_bytes
 
         dev = device
@@ -616,6 +808,7 @@ class ElasticKVCache(Cache):
             resident_layers=int(resident_layers),
             backend=backend,
             kv_quant=kv_quant_l,
+            kv_group_size=int(kv_group_size),
             fused_decode=use_fused,
             gpu_chunk_tokens=eff_chunk,
             enable_bg_daemon=enable_bg_daemon,
@@ -638,7 +831,18 @@ class ElasticKVCache(Cache):
         self._num_kv_heads = int(key_states.shape[1])
         self._head_dim = int(key_states.shape[3])
 
-        if self.kv_quant == "int8":
+        if self.kv_quant == "int4":
+            if (self._head_dim % self.kv_group_size) != 0:
+                raise ValueError(
+                    f"ElasticKVCache kv_quant='int4' requires head_dim ({self._head_dim}) "
+                    f"divisible by kv_group_size ({self.kv_group_size})"
+                )
+            row_count = 2 * self._batch_size * self._num_kv_heads
+            groups_per_row = self._head_dim // self.kv_group_size
+            data_bytes = row_count * (self._head_dim // 2)
+            self._kv_scales_off_bytes = _align_up(data_bytes, 4)
+            self._token_bytes = _align_up(self._kv_scales_off_bytes + row_count * groups_per_row * 4, 16)
+        elif self.kv_quant == "int8":
             row_count = 2 * self._batch_size * self._num_kv_heads
             data_bytes = row_count * self._head_dim
             self._kv_scales_off_bytes = _align_up(data_bytes, 2)
@@ -679,7 +883,7 @@ class ElasticKVCache(Cache):
                 )
             else:
                 self._layer_stride_bytes = self.max_seq_len * self._token_bytes
-                if self.kv_quant == "int8":
+                if self._is_quantized:
                     self._pageable_host = torch.empty(
                         (num_offloaded, self.max_seq_len, self._token_bytes),
                         dtype=torch.uint8,
@@ -698,13 +902,71 @@ class ElasticKVCache(Cache):
 
         self._allocated = True
 
+    @property
+    def _is_quantized(self) -> bool:
+        return self.kv_quant in ("int8", "int4")
+
+    def _pack_kv_quant(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        dst_u8: torch.Tensor,
+    ) -> None:
+        if self.kv_quant == "int4":
+            _pack_kv_int4(
+                key_states,
+                value_states,
+                dst_u8,
+                self._kv_scales_off_bytes,
+                self._token_bytes,
+                group_size=self.kv_group_size,
+            )
+        else:
+            _pack_kv_int8(
+                key_states,
+                value_states,
+                dst_u8,
+                self._kv_scales_off_bytes,
+                self._token_bytes,
+            )
+
+    def _unpack_kv_quant(
+        self,
+        src_u8: torch.Tensor,
+        dst_kv: torch.Tensor,
+        dst_offset: int = 0,
+    ) -> None:
+        if self.kv_quant == "int4":
+            _unpack_kv_int4(
+                src_u8,
+                dst_kv,
+                self._batch_size,
+                self._num_kv_heads,
+                self._head_dim,
+                self._kv_scales_off_bytes,
+                self._token_bytes,
+                dst_offset=dst_offset,
+                group_size=self.kv_group_size,
+            )
+        else:
+            _unpack_kv_int8(
+                src_u8,
+                dst_kv,
+                self._batch_size,
+                self._num_kv_heads,
+                self._head_dim,
+                self._kv_scales_off_bytes,
+                self._token_bytes,
+                dst_offset=dst_offset,
+            )
+
     def _layer_byte_offset(self, layer_idx: int) -> int:
         pos = self._offload_pos_of[layer_idx]
         return pos * self._layer_stride_bytes
 
     def _ensure_resident_capacity(self, layer_idx: int, req_len: int) -> torch.Tensor:
         buf = self._resident_bufs.get(layer_idx)
-        if self.kv_quant == "int8":
+        if self._is_quantized:
             if buf is not None and buf.shape[0] >= req_len:
                 return buf
             new_cap = min(self.max_seq_len, _align_up(req_len, self.gpu_chunk_tokens))
@@ -757,7 +1019,7 @@ class ElasticKVCache(Cache):
         new_cap = min(self.max_seq_len, _align_up(req_len, self.gpu_chunk_tokens))
         buf = None
         self._raw_slots[slot] = None
-        if self.kv_quant == "int8":
+        if self._is_quantized:
             buf = torch.empty((new_cap, self._token_bytes), dtype=torch.uint8, device=self._device)
         else:
             buf = torch.empty(
@@ -783,7 +1045,7 @@ class ElasticKVCache(Cache):
         new_cap = max(req_new_len, 64)
         buf = None
         self._d2h_slots[slot] = None
-        if self.kv_quant == "int8":
+        if self._is_quantized:
             buf = torch.empty((new_cap, self._token_bytes), dtype=torch.uint8, device=self._device)
         else:
             buf = torch.empty(
@@ -808,7 +1070,7 @@ class ElasticKVCache(Cache):
         if d2h_ev is not None:
             self._h2d_stream.wait_event(d2h_ev)
 
-        req_raw = min(self.max_seq_len, seq_len + 1) if self.kv_quant == "int8" else seq_len
+        req_raw = min(self.max_seq_len, seq_len + 1) if self._is_quantized else seq_len
         raw_buf = self._ensure_raw_slot(slot, req_raw)
         num_bytes = seq_len * self._token_bytes
 
@@ -864,15 +1126,24 @@ class ElasticKVCache(Cache):
                     )
 
     def _can_use_fused_decode(self, new_len: int) -> bool:
-        return (
-            self.fused_decode
-            and self.kv_quant == "int8"
-            and new_len == 1
-            and self._dtype == torch.float16
-            and (self._head_dim & 3) == 0
-            and self._head_dim <= 256
-            and (_EP_KV_INT8_FLASH_DECODE_F16 is not None or _load_kv_cuda_kernels())
-        )
+        if (
+            not self.fused_decode
+            or not self._is_quantized
+            or new_len != 1
+            or self._dtype != torch.float16
+            or (self._head_dim & 3) != 0
+            or self._head_dim > 256
+        ):
+            return False
+        if not _KV_CUDA_CHECKED:
+            _load_kv_cuda_kernels()
+        if self.kv_quant == "int4":
+            return (
+                _EP_KV_INT4_FLASH_DECODE_F16 is not None
+                and self.kv_group_size in (32, 64)
+                and (self._head_dim % self.kv_group_size) == 0
+            )
+        return _EP_KV_INT8_FLASH_DECODE_F16 is not None
 
     def _record_raw_consume(self, slot: int) -> None:
         consume_ev = torch.cuda.Event()
@@ -887,7 +1158,12 @@ class ElasticKVCache(Cache):
         softmax_scale: float,
         slot: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
-        if _EP_KV_INT8_FLASH_DECODE_F16 is None and not _load_kv_cuda_kernels():
+        if not _KV_CUDA_CHECKED:
+            _load_kv_cuda_kernels()
+        if self.kv_quant == "int4":
+            if _EP_KV_INT4_FLASH_DECODE_F16 is None:
+                return None
+        elif _EP_KV_INT8_FLASH_DECODE_F16 is None:
             return None
         if query.stride(3) != 1:
             query = query.contiguous()
@@ -906,24 +1182,45 @@ class ElasticKVCache(Cache):
         out = torch.empty((bsz, n_q_heads, 1, head_dim), dtype=torch.float16, device=self._device)
         q_sb = 0 if bsz == 1 else int(query.stride(0))
         q_sh = 0 if n_q_heads == 1 else int(query.stride(1))
-        rc = _EP_KV_INT8_FLASH_DECODE_F16(
-            query.data_ptr(),
-            q_sb,
-            q_sh,
-            kv_u8.data_ptr(),
-            out.data_ptr(),
-            self._flash_ws.data_ptr(),
-            bsz,
-            n_q_heads,
-            self._num_kv_heads,
-            int(seq_len),
-            head_dim,
-            int(self._kv_scales_off_bytes),
-            int(self._token_bytes),
-            float(softmax_scale),
-            max_splits,
-            _current_cuda_stream_ptr(self._device),
-        )
+        if self.kv_quant == "int4":
+            rc = _EP_KV_INT4_FLASH_DECODE_F16(
+                query.data_ptr(),
+                q_sb,
+                q_sh,
+                kv_u8.data_ptr(),
+                out.data_ptr(),
+                self._flash_ws.data_ptr(),
+                bsz,
+                n_q_heads,
+                self._num_kv_heads,
+                int(seq_len),
+                head_dim,
+                int(self.kv_group_size),
+                int(self._kv_scales_off_bytes),
+                int(self._token_bytes),
+                float(softmax_scale),
+                max_splits,
+                _current_cuda_stream_ptr(self._device),
+            )
+        else:
+            rc = _EP_KV_INT8_FLASH_DECODE_F16(
+                query.data_ptr(),
+                q_sb,
+                q_sh,
+                kv_u8.data_ptr(),
+                out.data_ptr(),
+                self._flash_ws.data_ptr(),
+                bsz,
+                n_q_heads,
+                self._num_kv_heads,
+                int(seq_len),
+                head_dim,
+                int(self._kv_scales_off_bytes),
+                int(self._token_bytes),
+                float(softmax_scale),
+                max_splits,
+                _current_cuda_stream_ptr(self._device),
+            )
         if rc != 0:
             return None
         if slot is not None:
@@ -975,15 +1272,9 @@ class ElasticKVCache(Cache):
         # Fast path: GPU-resident layer
         if layer_idx < self.resident_layers:
             buf = self._ensure_resident_capacity(layer_idx, total_len)
-            if self.kv_quant == "int8":
+            if self._is_quantized:
                 if use_fused:
-                    _pack_kv_int8(
-                        key_states,
-                        value_states,
-                        buf[old_len:total_len],
-                        self._kv_scales_off_bytes,
-                        self._token_bytes,
-                    )
+                    self._pack_kv_quant(key_states, value_states, buf[old_len:total_len])
                     layer._seq_len = total_len
                     if (
                         layer_idx == self.resident_layers - 1
@@ -997,25 +1288,10 @@ class ElasticKVCache(Cache):
 
                 active = self._ensure_active_kv(total_len)
                 if old_len > 0:
-                    _unpack_kv_int8(
-                        buf[:old_len],
-                        active,
-                        self._batch_size,
-                        self._num_kv_heads,
-                        self._head_dim,
-                        self._kv_scales_off_bytes,
-                        self._token_bytes,
-                        dst_offset=0,
-                    )
+                    self._unpack_kv_quant(buf[:old_len], active, dst_offset=0)
                 active[0, :, :, old_len:total_len, :].copy_(key_states)
                 active[1, :, :, old_len:total_len, :].copy_(value_states)
-                _pack_kv_int8(
-                    key_states,
-                    value_states,
-                    buf[old_len:total_len],
-                    self._kv_scales_off_bytes,
-                    self._token_bytes,
-                )
+                self._pack_kv_quant(key_states, value_states, buf[old_len:total_len])
                 layer._seq_len = total_len
                 k_out = active[0, :, :, :total_len, :]
                 v_out = active[1, :, :, :total_len, :]
@@ -1069,13 +1345,7 @@ class ElasticKVCache(Cache):
                 raw_buf = self._ensure_raw_slot(slot, total_len)
 
             # Pack the 1 appended token directly into raw_buf[old_len:total_len]
-            _pack_kv_int8(
-                key_states,
-                value_states,
-                raw_buf[old_len:total_len],
-                self._kv_scales_off_bytes,
-                self._token_bytes,
-            )
+            self._pack_kv_quant(key_states, value_states, raw_buf[old_len:total_len])
 
             # Schedule incremental D2H write for ONLY the 1 appended token via d2h_buf
             if self._d2h_done_events[slot] is not None:
@@ -1115,17 +1385,8 @@ class ElasticKVCache(Cache):
         if old_len > 0:
             raw_buf = self._raw_slots[slot]
             assert raw_buf is not None
-            if self.kv_quant == "int8":
-                _unpack_kv_int8(
-                    raw_buf[:old_len],
-                    active,
-                    self._batch_size,
-                    self._num_kv_heads,
-                    self._head_dim,
-                    self._kv_scales_off_bytes,
-                    self._token_bytes,
-                    dst_offset=0,
-                )
+            if self._is_quantized:
+                self._unpack_kv_quant(raw_buf[:old_len], active, dst_offset=0)
             else:
                 # raw_buf[:old_len] is [old_len, 2, B, H, D] -> permute to [2, B, H, old_len, D]
                 active[:, :, :, :old_len, :].copy_(raw_buf[:old_len].permute(1, 2, 3, 0, 4))
@@ -1141,14 +1402,8 @@ class ElasticKVCache(Cache):
             if self._d2h_done_events[slot] is not None:
                 compute_stream.wait_event(self._d2h_done_events[slot])
             d2h_buf = self._ensure_d2h_slot(slot, new_len)
-            if self.kv_quant == "int8":
-                _pack_kv_int8(
-                    key_states,
-                    value_states,
-                    d2h_buf[:new_len],
-                    self._kv_scales_off_bytes,
-                    self._token_bytes,
-                )
+            if self._is_quantized:
+                self._pack_kv_quant(key_states, value_states, d2h_buf[:new_len])
             else:
                 # Pack [B, H, new_len, D] -> [new_len, 2, B, H, D]
                 d2h_buf[:new_len, 0].copy_(key_states.permute(2, 0, 1, 3))
@@ -1205,11 +1460,11 @@ class ElasticKVCache(Cache):
         if layer_idx < self.resident_layers:
             buf = self._resident_bufs[layer_idx]
             idx = beam_idx.to(self._device)
-            if self.kv_quant == "int8":
+            if self._is_quantized:
                 k, v = self.get_layer_kv(layer_idx)
                 k = k.index_select(0, idx)
                 v = v.index_select(0, idx)
-                _pack_kv_int8(k, v, buf[:seq_len], self._kv_scales_off_bytes, self._token_bytes)
+                self._pack_kv_quant(k, v, buf[:seq_len])
             else:
                 buf[:, :, :, :seq_len, :] = buf[:, :, :, :seq_len, :].index_select(1, idx)
             return
@@ -1219,9 +1474,9 @@ class ElasticKVCache(Cache):
         idx = beam_idx.to(self._device)
         k = k.index_select(0, idx)
         v = v.index_select(0, idx)
-        if self.kv_quant == "int8":
+        if self._is_quantized:
             packed = torch.empty((seq_len, self._token_bytes), dtype=torch.uint8, device=self._device)
-            _pack_kv_int8(k, v, packed, self._kv_scales_off_bytes, self._token_bytes)
+            self._pack_kv_quant(k, v, packed)
         else:
             packed = torch.empty(
                 (seq_len, 2, self._batch_size, self._num_kv_heads, self._head_dim),
@@ -1257,28 +1512,19 @@ class ElasticKVCache(Cache):
             return empty, empty
         if layer_idx < self.resident_layers:
             buf = self._resident_bufs[layer_idx]
-            if self.kv_quant == "int8":
+            if self._is_quantized:
                 out_kv = torch.empty(
                     (2, self._batch_size, self._num_kv_heads, seq_len, self._head_dim),
                     dtype=self._dtype,
                     device=self._device,
                 )
-                _unpack_kv_int8(
-                    buf[:seq_len],
-                    out_kv,
-                    self._batch_size,
-                    self._num_kv_heads,
-                    self._head_dim,
-                    self._kv_scales_off_bytes,
-                    self._token_bytes,
-                    dst_offset=0,
-                )
+                self._unpack_kv_quant(buf[:seq_len], out_kv, dst_offset=0)
                 return out_kv[0], out_kv[1]
             return (
                 buf[0, :, :, :seq_len, :].clone(),
                 buf[1, :, :, :seq_len, :].clone(),
             )
-        if self.kv_quant == "int8":
+        if self._is_quantized:
             tmp = torch.empty((seq_len, self._token_bytes), dtype=torch.uint8, device=self._device)
         else:
             tmp = torch.empty(
@@ -1302,22 +1548,13 @@ class ElasticKVCache(Cache):
         else:
             pos = self._offload_pos_of[layer_idx]
             tmp.copy_(self._pageable_host[pos, :seq_len])
-        if self.kv_quant == "int8":
+        if self._is_quantized:
             out_kv = torch.empty(
                 (2, self._batch_size, self._num_kv_heads, seq_len, self._head_dim),
                 dtype=self._dtype,
                 device=self._device,
             )
-            _unpack_kv_int8(
-                tmp,
-                out_kv,
-                self._batch_size,
-                self._num_kv_heads,
-                self._head_dim,
-                self._kv_scales_off_bytes,
-                self._token_bytes,
-                dst_offset=0,
-            )
+            self._unpack_kv_quant(tmp, out_kv, dst_offset=0)
             return out_kv[0], out_kv[1]
         return (
             tmp[:, 0].permute(1, 2, 0, 3).contiguous(),
@@ -1386,6 +1623,7 @@ class ElasticKVCache(Cache):
         out: Dict[str, Any] = {
             "backend": self.backend,
             "kv_quant": self.kv_quant,
+            "kv_group_size": self.kv_group_size if self.kv_quant == "int4" else None,
             "fused_decode": self.fused_decode,
             "fused_decode_calls": self.fused_decode_calls,
             "num_layers": self.num_layers,
