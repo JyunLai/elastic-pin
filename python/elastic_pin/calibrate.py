@@ -16,7 +16,12 @@ import torch
 import torch.nn.functional as F
 
 from ._native import ElasticPinPool, detect_hardware
-from .quant4 import dequantize_nf4_ref, quantize_nf4_groupwise
+from .quant4 import (
+    dequantize_nf4_ref,
+    probe_gemm_compute_dtype,
+    quantize_nf4_groupwise,
+    set_gemm_compute_dtype,
+)
 from .dispatch import detect_arch_profile
 
 CALIB_SCHEMA_VERSION = "elastic_pin_hw_calib_v2"
@@ -51,6 +56,8 @@ def hardware_fingerprint(device_id: int = 0) -> str:
             "cpu": cpu_model,
             "cpu_threads": hw.cpu_threads,
             "torch_threads": torch_threads,
+            "torch_version": torch.__version__,
+            "cuda_version": str(torch.version.cuda),
         }
     else:
         payload = {
@@ -106,6 +113,9 @@ class HardwareCalibration:
     t_gpu_1tok_per_mb_ms: float
     calibrated_at_unix: float
     t_cpu_nf4_1tok_per_mb_ms: float = 9.0
+    preferred_gemm_dtype: str = "float16"
+    gpu_fp16_tflops: float = 0.0
+    gpu_fp32_tflops: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -276,7 +286,28 @@ def calibrate_hardware(
         try:
             data = json.loads(profile_path.read_text(encoding="utf-8"))
             if data.get("schema_version") == CALIB_SCHEMA_VERSION and data.get("fingerprint") == fp:
-                return HardwareCalibration.from_dict(data)
+                calib = HardwareCalibration.from_dict(data)
+                if torch.cuda.is_available():
+                    if calib.gpu_fp16_tflops > 0.0 or calib.gpu_fp32_tflops > 0.0:
+                        set_gemm_compute_dtype(
+                            torch.float32 if calib.preferred_gemm_dtype == "float32" else torch.float16,
+                            device_id,
+                        )
+                    else:
+                        # Legacy/unprobed profile: self-heal via cached or fresh GEMM probe
+                        gemm_dt, fp16_tf, fp32_tf = probe_gemm_compute_dtype(device_id, cache_dir=cdir)
+                        gemm_dt_str = "float32" if gemm_dt == torch.float32 else "float16"
+                        data["preferred_gemm_dtype"] = gemm_dt_str
+                        data["gpu_fp16_tflops"] = fp16_tf
+                        data["gpu_fp32_tflops"] = fp32_tf
+                        calib = HardwareCalibration.from_dict(data)
+                        try:
+                            tmp_path = profile_path.with_suffix(".json.tmp")
+                            tmp_path.write_text(json.dumps(calib.to_dict(), indent=2), encoding="utf-8")
+                            os.replace(tmp_path, profile_path)
+                        except OSError:
+                            pass
+                return calib
         except Exception:
             pass
 
@@ -385,6 +416,9 @@ def calibrate_hardware(
         t_gpu_1_ms = (time.perf_counter() - t0) * 1000.0 / gpu_iters
         del x_g, gu_g, dn_g
 
+        gemm_dt, fp16_tf, fp32_tf = probe_gemm_compute_dtype(device_id, force=force, cache_dir=cdir)
+        gemm_dt_str = "float32" if gemm_dt == torch.float32 else "float16"
+
         calib = HardwareCalibration(
             schema_version=CALIB_SCHEMA_VERSION,
             fingerprint=fp,
@@ -406,6 +440,9 @@ def calibrate_hardware(
             t_cpu_4tok_per_mb_ms=t_cpu_4_ms / ref_mb,
             t_gpu_1tok_per_mb_ms=t_gpu_1_ms / ref_mb,
             t_cpu_nf4_1tok_per_mb_ms=cpu_nf4_per_mb,
+            preferred_gemm_dtype=gemm_dt_str,
+            gpu_fp16_tflops=fp16_tf,
+            gpu_fp32_tflops=fp32_tf,
             calibrated_at_unix=time.time(),
         )
 

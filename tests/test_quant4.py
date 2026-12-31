@@ -65,3 +65,53 @@ def test_nf4_triton_dequant_and_gemv_parity(out_f, in_f, has_bias):
     y_prefill = mod(x16)
     y_prefill_ref = F.linear(x16, w_ref, bias)
     assert torch.allclose(y_prefill, y_prefill_ref, atol=1e-2, rtol=1e-2)
+
+
+def test_nf4_dequant_fp32_and_gemm_probe(monkeypatch):
+    """Verify direct NF4->FP32 Triton dequant, hysteresis selector, env override, and parity."""
+    from elastic_pin.quant4 import (
+        clear_gemm_compute_dtype_cache,
+        nf4_linear_dequant,
+        resolve_gemm_compute_dtype,
+        select_gemm_dtype_from_timings,
+    )
+
+    # 1. Hysteresis policy (hardware-agnostic)
+    assert select_gemm_dtype_from_timings(t_fp16_ms=2.0, t_fp32_ms=4.0) == torch.float16  # Tensor Core GPU
+    assert select_gemm_dtype_from_timings(t_fp16_ms=2.0, t_fp32_ms=1.7) == torch.float16  # Within 25% hysteresis
+    assert select_gemm_dtype_from_timings(t_fp16_ms=20.0, t_fp32_ms=4.0) == torch.float32  # Non-TC / fallback GPU
+
+    if not torch.cuda.is_available():
+        return
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(123)
+    w = torch.randn((512, 1024), dtype=torch.float16, device=dev)
+    qw, sc = quantize_nf4_groupwise(w, group_size=64)
+
+    # 2. Direct NF4 -> FP32 kernel exactness vs PyTorch FP32 reference
+    w_f32_ref = dequantize_nf4_ref(qw, sc, group_size=64, out_dtype=torch.float32)
+    w_f32_tri = torch.empty((512, 1024), dtype=torch.float32, device=dev)
+    nf4_dequant_into(qw, sc, w_f32_tri, group_size=64)
+    max_err = (w_f32_ref - w_f32_tri).abs().max().item()
+    assert max_err < 1e-6, f"NF4->FP32 dequant mismatch: {max_err}"
+
+    # 3. Env override & FP16 vs FP32 linear parity
+    x = torch.randn((64, 1024), dtype=torch.float16, device=dev)
+    bias = torch.randn((512,), dtype=torch.float16, device=dev)
+    holder = [None]
+    try:
+        monkeypatch.setenv("ELASTIC_PIN_GEMM_DTYPE", "fp16")
+        assert resolve_gemm_compute_dtype(dev) == torch.float16
+        y16 = nf4_linear_dequant(x, qw, sc, bias, 64, holder)
+
+        monkeypatch.setenv("ELASTIC_PIN_GEMM_DTYPE", "fp32")
+        assert resolve_gemm_compute_dtype(dev) == torch.float32
+        y32 = nf4_linear_dequant(x, qw, sc, bias, 64, holder)
+
+        assert y16.dtype == torch.float16 and y32.dtype == torch.float16
+        cos = torch.nn.functional.cosine_similarity(y16.reshape(-1).float(), y32.reshape(-1).float(), dim=0).item()
+        assert cos > 0.9999, f"FP16 vs FP32 nf4_linear_dequant diverged: cos={cos}"
+    finally:
+        monkeypatch.delenv("ELASTIC_PIN_GEMM_DTYPE", raising=False)
+        clear_gemm_compute_dtype_cache()

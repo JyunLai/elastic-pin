@@ -112,3 +112,35 @@ def test_cost_model_nf4_prefers_gpu_dma():
     )
     assert pol_nf4.enable_cpu_fallback is False
     assert pol_nf4.cpu_coexec_cap == 0
+
+
+def test_calibrate_populates_and_preserves_gemm_dtype(tmp_path):
+    """Ensure CUDA calibration records real GEMM TFLOPS and self-heals legacy 0.0 profiles."""
+    import json
+    import torch
+    from elastic_pin.calibrate import calibrate_hardware, hardware_fingerprint
+    from elastic_pin.quant4 import clear_gemm_compute_dtype_cache, resolve_gemm_compute_dtype
+
+    if not torch.cuda.is_available():
+        return
+
+    clear_gemm_compute_dtype_cache()
+    c1 = calibrate_hardware(0, force=True, cache_dir=tmp_path)
+    assert c1.gpu_fp16_tflops > 0.0 and c1.gpu_fp32_tflops > 0.0
+    expected_dt = torch.float32 if c1.preferred_gemm_dtype == "float32" else torch.float16
+    assert resolve_gemm_compute_dtype(torch.device("cuda:0")) == expected_dt
+
+    # Simulate legacy profile on disk with missing/zero GEMM TFLOPS & default float16
+    fp = hardware_fingerprint(0)
+    prof_path = tmp_path / f"hw_profile_{fp}.json"
+    d = json.loads(prof_path.read_text(encoding="utf-8"))
+    d["preferred_gemm_dtype"] = "float16"
+    d["gpu_fp16_tflops"] = 0.0
+    d["gpu_fp32_tflops"] = 0.0
+    prof_path.write_text(json.dumps(d), encoding="utf-8")
+
+    clear_gemm_compute_dtype_cache()
+    c2 = calibrate_hardware(0, force=False, cache_dir=tmp_path)
+    assert c2.gpu_fp16_tflops > 0.0 and c2.gpu_fp32_tflops > 0.0
+    assert c2.preferred_gemm_dtype == c1.preferred_gemm_dtype
+    assert resolve_gemm_compute_dtype(torch.device("cuda:0")) == expected_dt
