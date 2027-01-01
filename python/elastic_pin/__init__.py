@@ -1,7 +1,7 @@
 from ._native import ElasticPinPool, HardwareInfo, PoolStats, detect_hardware
 from .dispatch import ArchProfile, KernelLaunchConfig, detect_arch_profile, resolve_arch_profile
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
 
 __all__ = [
     "__version__",
@@ -24,14 +24,15 @@ except ImportError:
     load_elastic_model = None
 
 try:
-    from .kv_cache import ElasticKVCache, ElasticKVLayer, enable_elastic_flash_decode, prefill_chunked, register_elastic_attention
+    from .kv_cache import ElasticKVCache, ElasticKVLayer, enable_elastic_flash_decode, prefill_chunked, rebalance_moe_kv, register_elastic_attention
 
-    __all__.extend(["ElasticKVCache", "ElasticKVLayer", "enable_elastic_flash_decode", "prefill_chunked", "register_elastic_attention"])
+    __all__.extend(["ElasticKVCache", "ElasticKVLayer", "enable_elastic_flash_decode", "prefill_chunked", "rebalance_moe_kv", "register_elastic_attention"])
 except ImportError:
     ElasticKVCache = None
     ElasticKVLayer = None
     enable_elastic_flash_decode = None
     prefill_chunked = None
+    rebalance_moe_kv = None
     register_elastic_attention = None
 
 try:

@@ -621,3 +621,379 @@ def test_elastic_kv_int8_fused_odd_offloaded_layers():
                 assert max_diff < 5e-3, f"Layer {l} slot clobbered! max_diff={max_diff:.5f}"
     finally:
         kv.close()
+
+
+@pytest.mark.parametrize("group_size", [64, 32])
+@pytest.mark.parametrize("resident_layers", [0, 2, 4])
+def test_int4_kv_cache_fused_decode_and_roundtrip(group_size: int, resident_layers: int):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(123)
+    B, Hq, Hkv, D = 1, 8, 4, 128
+    n_layers = 4
+    prefill_len = 256
+    decode_steps = 4
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    kv = ElasticKVCache(
+        num_layers=n_layers,
+        max_seq_len=512,
+        resident_layers=resident_layers,
+        kv_quant="int4",
+        kv_group_size=group_size,
+        fused_decode=True,
+        gpu_chunk_tokens=128,
+        enable_bg_daemon=False,
+    )
+    try:
+        for chunk in range(2):
+            for l in range(n_layers):
+                k = torch.randn((B, Hkv, 128, D), dtype=torch.float16, device="cuda")
+                v = torch.randn((B, Hkv, 128, D), dtype=torch.float16, device="cuda")
+                k_out, v_out = kv.update(k, v, l)
+                assert k_out.shape == (B, Hkv, (chunk + 1) * 128, D)
+                assert v_out.shape == k_out.shape
+
+        for step in range(decode_steps):
+            for l in range(n_layers):
+                q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda")
+                k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+                v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+                handle, v_none = kv.update(k1, v1, l)
+                assert isinstance(handle, _FusedInt8KVHandle)
+                assert v_none is None
+                out, _ = elastic_int8_attention_forward(_DummyMod(), q, handle, None, None, scaling=scale)
+                assert out.shape == (B, 1, Hq, D)
+
+                k_all, v_all = kv.get_layer_kv(l)
+                assert k_all.shape == (B, Hkv, prefill_len + step + 1, D)
+                k_rep = k_all.repeat_interleave(Hq // Hkv, dim=1)
+                v_rep = v_all.repeat_interleave(Hq // Hkv, dim=1)
+                ref = torch.nn.functional.scaled_dot_product_attention(q, k_rep, v_rep, scale=scale)
+                ref = ref.transpose(1, 2)
+                max_diff = float((out - ref).abs().max())
+                assert max_diff < 5e-3, f"INT4 fused mismatch at L{l} step {step}: {max_diff}"
+
+        st = kv.stats()
+        assert st["kv_quant"] == "int4"
+        assert st["kv_group_size"] == group_size
+        assert st["fused_decode_calls"] == n_layers * decode_steps
+        assert kv._token_bytes < 2 * B * Hkv * D
+    finally:
+        kv.close()
+
+
+def test_int4_auto_configure_sizing():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from types import SimpleNamespace
+    from elastic_pin.kv_cache import ElasticKVCache
+
+    cfg = SimpleNamespace(num_hidden_layers=24, num_attention_heads=16, num_key_value_heads=16, hidden_size=2048)
+    model = SimpleNamespace(config=cfg)
+    kv4 = ElasticKVCache.auto_configure(
+        model, max_seq_len=32768, kv_quant="int4", kv_group_size=64, fused_decode=True, headroom_mb=150.0, enable_bg_daemon=False
+    )
+    kv8 = ElasticKVCache.auto_configure(
+        model, max_seq_len=32768, kv_quant="int8", fused_decode=True, headroom_mb=150.0, enable_bg_daemon=False
+    )
+    try:
+        assert kv4.kv_quant == "int4"
+        assert kv4.fused_decode is True
+        assert kv4.resident_layers >= kv8.resident_layers
+    finally:
+        kv4.close()
+        kv8.close()
+
+
+@pytest.mark.parametrize("kv_quant", ["int4", "int8", "none"])
+@pytest.mark.parametrize("backend", ["elastic_pin", "cpu_pageable"])
+def test_promote_resident_layers_partial_and_full(kv_quant: str, backend: str):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(77)
+    B, Hq, Hkv, D = 1, 8, 4, 128
+    n_layers = 6
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    kv = ElasticKVCache(
+        num_layers=n_layers,
+        max_seq_len=384,
+        resident_layers=1,
+        backend=backend,
+        kv_quant=kv_quant,
+        kv_group_size=64,
+        fused_decode=(kv_quant in ("int4", "int8")),
+        gpu_chunk_tokens=128,
+        enable_bg_daemon=False,
+    )
+    try:
+        # Prefill 256 tokens across 6 layers (1 resident, 5 offloaded)
+        ref_kv = []
+        for l in range(n_layers):
+            k = torch.randn((B, Hkv, 256, D), dtype=torch.float16, device="cuda")
+            v = torch.randn((B, Hkv, 256, D), dtype=torch.float16, device="cuda")
+            kv.update(k, v, l)
+            ref_kv.append(kv.get_layer_kv(l))
+
+        # Partial promotion: 1 -> 3 resident (3 remain offloaded, host offsets must remain valid!)
+        p1 = kv.promote_resident_layers(max_layers=2, headroom_mb=50.0)
+        assert p1 == 2
+        assert kv.resident_layers == 3
+        assert kv._offloaded_layer_ids == [3, 4, 5]
+
+        # Decode 1 step across mixed resident + offloaded layers & verify exact match
+        for l in range(n_layers):
+            k0, v0 = kv.get_layer_kv(l)
+            assert torch.equal(k0, ref_kv[l][0])
+            assert torch.equal(v0, ref_kv[l][1])
+
+            q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda")
+            k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            res_k, res_v = kv.update(k1, v1, l)
+            if isinstance(res_k, _FusedInt8KVHandle):
+                out, _ = elastic_int8_attention_forward(_DummyMod(), q, res_k, None, None, scaling=scale)
+                k_all, v_all = kv.get_layer_kv(l)
+                ref = torch.nn.functional.scaled_dot_product_attention(
+                    q, k_all.repeat_interleave(Hq // Hkv, dim=1), v_all.repeat_interleave(Hq // Hkv, dim=1), scale=scale
+                ).transpose(1, 2)
+                assert float((out - ref).abs().max()) < 5e-3
+            else:
+                assert res_k.shape == (B, Hkv, 257, D)
+
+        # Full promotion: 3 -> 6 resident (0 offloaded, raw_slots freed)
+        p2 = kv.promote_resident_layers(headroom_mb=50.0)
+        assert p2 == 3
+        assert kv.resident_layers == n_layers
+        assert kv._offloaded_layer_ids == []
+        assert kv._raw_slots == [None, None]
+
+        # Decode another step with 100% resident layers
+        for l in range(n_layers):
+            q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda")
+            k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda")
+            res_k, res_v = kv.update(k1, v1, l)
+            if isinstance(res_k, _FusedInt8KVHandle):
+                out, _ = elastic_int8_attention_forward(_DummyMod(), q, res_k, None, None, scaling=scale)
+                assert out.shape == (B, 1, Hq, D)
+            assert kv.layers[l]._seq_len == 258
+    finally:
+        kv.close()
+
+
+def test_moe_resize_vram_slots_and_rebalance(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin import ElasticKVCache, MoEExpertSlabCache, pack_moe_experts_from_tensors, rebalance_moe_kv
+
+    torch.manual_seed(99)
+    L, E, H, I = 2, 16, 256, 512
+    expert_iter = [
+        (
+            l,
+            e,
+            torch.randn((2 * I, H), dtype=torch.float16),
+            torch.randn((H, I), dtype=torch.float16),
+        )
+        for l in range(L)
+        for e in range(E)
+    ]
+    bin_path, manifest = pack_moe_experts_from_tensors(
+        expert_iter,
+        num_layers=L,
+        num_experts=E,
+        hidden_dim=H,
+        intermediate_dim=I,
+        dtype=torch.float16,
+        out_path=tmp_path / "tiny_moe.epmoe",
+        quant="nf4",
+        group_size=64,
+        slab_align_bytes=4096,
+    )
+    moe = MoEExpertSlabCache(bin_path, manifest, num_vram_slots=24, enable_bg_daemon=False, enable_cpu_fallback=False)
+    kv = ElasticKVCache(num_layers=4, max_seq_len=256, resident_layers=0, kv_quant="int4", fused_decode=True, enable_bg_daemon=False)
+    try:
+        # Touch a few experts so LFU frequencies are populated
+        x = torch.randn((1, H), dtype=torch.float16, device="cuda")
+        top_idx = torch.tensor([[0, 1, 2, 3]], dtype=torch.long, device="cuda")
+        top_wt = torch.tensor([[0.25, 0.25, 0.25, 0.25]], dtype=torch.float16, device="cuda")
+        for _ in range(5):
+            y_before = moe.forward_layer_experts(layer_idx=0, hidden_states=x, top_k_index=top_idx, top_k_weights=top_wt, act_fn=torch.nn.functional.silu)
+        hot_key = (0, 0)
+        assert hot_key in moe._key_to_slot
+
+        # Shrink MoE slots 24 -> 12 and verify hot experts stay cached & outputs match identically
+        new_n = moe.resize_vram_slots(12, preserve_hot=True)
+        assert new_n == 12
+        assert moe.num_vram_slots == 12
+        assert hot_key in moe._key_to_slot
+        y_after = moe.forward_layer_experts(layer_idx=0, hidden_states=x, top_k_index=top_idx, top_k_weights=top_wt, act_fn=torch.nn.functional.silu)
+        assert float((y_before - y_after).abs().max()) < 1e-3
+
+        # Test rebalance_moe_kv coordination
+        for l in range(4):
+            kv.update(
+                torch.randn((1, 4, 128, 128), dtype=torch.float16, device="cuda"),
+                torch.randn((1, 4, 128, 128), dtype=torch.float16, device="cuda"),
+                l,
+            )
+        info = rebalance_moe_kv(moe, kv, min_moe_slots=8, headroom_mb=50.0)
+        assert info["after_resident"] == 4
+        assert info["promoted_layers"] == 4
+    finally:
+        kv.close()
+        moe.close()
+
+
+def test_m3_resident_sparse_and_needle_recall():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(123)
+    B, Hq, Hkv, S, D = 1, 8, 4, 1024, 128
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    kv = ElasticKVCache(
+        num_layers=2,
+        max_seq_len=1280,
+        resident_layers=2,
+        kv_quant="int4",
+        kv_group_size=64,
+        fused_decode=True,
+        sparse_decode=True,
+        kv_page_size=32,
+        sparse_top_k_pages=8,
+        sparse_sink_pages=1,
+        sparse_recent_pages=2,
+        sparse_min_seq_len=256,
+        enable_bg_daemon=False,
+    )
+    try:
+        k = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.2
+        v = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.1
+        # Plant a strong needle key+value far outside sink (0..31) and recent (960..1023)
+        needle_pos = 420
+        needle_dir = torch.nn.functional.normalize(torch.randn((D,), dtype=torch.float16, device="cuda"), dim=0)
+        needle_val = torch.randn((D,), dtype=torch.float16, device="cuda") * 5.0
+        k[0, 1, needle_pos] = needle_dir * 8.0
+        v[0, 1, needle_pos] = needle_val
+
+        for l in range(2):
+            kv.update(k, v, l)
+
+        # Decode query aligned with planted needle on KV head 1 (Q heads 2, 3)
+        q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda") * 0.1
+        q[0, 2, 0] = needle_dir * 4.0
+        k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.2
+        v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.1
+        h0, _ = kv.update(k1, v1, 0)
+        assert isinstance(h0, _FusedInt8KVHandle) and not h0.is_sparse_offload
+        out_sp, _ = elastic_int8_attention_forward(_DummyMod(), q, h0, None, None, scaling=scale)
+        assert kv.sparse_decode_calls == 1
+
+        # Compare against exact dense INT4 reference on the planted head
+        k_all, v_all = kv.get_layer_kv(0)
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q,
+            k_all.repeat_interleave(Hq // Hkv, dim=1),
+            v_all.repeat_interleave(Hq // Hkv, dim=1),
+            scale=scale,
+        ).transpose(1, 2)
+        cos = torch.nn.functional.cosine_similarity(out_sp[0, 0, 2].float().unsqueeze(0), ref[0, 0, 2].float().unsqueeze(0)).item()
+        assert cos > 0.999, f"Needle retrieval cosine too low: {cos}"
+
+        # With top_k_pages >= num_pages (33), sparse path falls back cleanly to dense exact
+        kv.sparse_top_k_pages = 64
+        prev_sp = kv.sparse_decode_calls
+        out_all, _ = elastic_int8_attention_forward(_DummyMod(), q, h0, None, None, scaling=scale)
+        assert kv.sparse_decode_calls == prev_sp
+        assert float((out_all - ref).abs().max()) < 5e-3
+    finally:
+        kv.close()
+
+
+@pytest.mark.parametrize("backend", ["elastic_pin", "cpu_pageable"])
+def test_m3_offloaded_sparse_page_fetch_and_dynamic_enable(backend: str):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(321)
+    B, Hq, Hkv, S, D = 1, 8, 4, 1024, 128
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    # Start dense (sparse_decode=False), then dynamically enable post-prefill
+    kv = ElasticKVCache(
+        num_layers=3,
+        max_seq_len=1280,
+        resident_layers=1,
+        backend=backend,
+        kv_quant="int4",
+        kv_group_size=64,
+        fused_decode=True,
+        enable_bg_daemon=False,
+    )
+    try:
+        k = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.2
+        v = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.1
+        needle_pos = 515
+        needle_dir = torch.nn.functional.normalize(torch.randn((D,), dtype=torch.float16, device="cuda"), dim=0)
+        needle_val = torch.randn((D,), dtype=torch.float16, device="cuda") * 6.0
+        k[0, 3, needle_pos] = needle_dir * 8.0
+        v[0, 3, needle_pos] = needle_val
+
+        for l in range(3):
+            kv.update(k, v, l)
+
+        built = kv.enable_sparse_decode(
+            page_size=32, top_k_pages=8, sink_pages=1, recent_pages=2, min_seq_len=256, offload_fetch=True
+        )
+        assert built == 3
+
+        kv.h2d_bytes = 0
+        q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda") * 0.1
+        q[0, 6, 0] = needle_dir * 4.0
+        for l in range(3):
+            k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.2
+            v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.1
+            h, _ = kv.update(k1, v1, l)
+            assert isinstance(h, _FusedInt8KVHandle)
+            if l >= 1:
+                assert h.is_sparse_offload
+            out_sp, _ = elastic_int8_attention_forward(_DummyMod(), q, h, None, None, scaling=scale)
+            k_all, v_all = kv.get_layer_kv(l)
+            ref = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k_all.repeat_interleave(Hq // Hkv, dim=1),
+                v_all.repeat_interleave(Hq // Hkv, dim=1),
+                scale=scale,
+            ).transpose(1, 2)
+            cos = torch.nn.functional.cosine_similarity(out_sp[0, 0, 6].float().unsqueeze(0), ref[0, 0, 6].float().unsqueeze(0)).item()
+            assert cos > 0.998, f"layer={l} backend={backend} needle cosine too low: {cos}"
+
+        st = kv.stats()
+        assert st["sparse_offload_fetches"] == 2
+        # Fetched 8/32 = 25% of pages per offloaded layer!
+        assert st["sparse_offload_avg_pages_ratio"] <= 0.30
+        assert kv.h2d_bytes < 2 * S * kv._token_bytes * 0.35
+    finally:
+        kv.close()

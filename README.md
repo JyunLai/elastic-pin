@@ -53,6 +53,55 @@ flowchart LR
 * **Calibrated Adaptive Watermarks:** Automatically detects GPU/Host hardware and sets `reclaim_watermark = clamp(8% * HostRAM, 1024, 2048)` MiB with a `+512 MiB` hysteresis band alongside Linux PSI stall monitoring.
 * **Portable C ABI & PyTorch Engine:** Clean C API (`include/elastic_pin/c_api.h`) with zero-copy ctypes bindings, `scikit-build-core` packaging, and a drop-in HuggingFace LLM streaming engine (`ElasticModelEngine`).
 
+## 7.57x Faster 32K Decode & 64K Context on 6 GiB VRAM (`v0.9.3`)
+
+`v0.9.3` pushes **32K-context 14.3B MoE decode on a 6 GiB GTX 1660 Ti** from `3.56 tok/s` (`v0.9.2`) to **`26.95 tok/s` (`7.57x`, 100% NIAH pass)** and unlocks **zero-OOM 64K-context inference at `19.90 tok/s`**:
+
+- **M1 (Native CUDA Asymmetric INT4 KV):** Per-group (`g=64`) uint4 KV cache and fused Flash-Decoding (`ep_kv_int4_flash_decode_f16`) cut 32K KV size in half (`~1.62 GiB` vs `~2.93 GiB` INT8), lifting baseline to `6.10 tok/s`.
+- **M2 (Defrag & MoE-KV Rebalance):** `rebalance_moe_kv()` reclaims prefill scratch and resizes Tier-1 MoE slabs (`716 -> 452` in `1.09s`, keeping hot experts) to promote `24/24` KV layers (`0.0 MiB/tok`, **`20.15 tok/s`**).
+- **M3 (Quest Page-Level Sparse Decode):** `enable_sparse_decode()` builds a GPU INT8 page min/max index (`page_size=32`, `58.9 ms` / `102 MiB` at 32K) and attends Top-K pages (`sink=4`, `recent=16`). Offloaded layers fetch only Top-K pages and free `_raw_slots`, cutting KV PCIe traffic by `15.1x-30.3x`.
+
+![v0.9.3 32K/64K INT4, Rebalance & Quest Sparse](docs/assets/v093_long_context_sparse.png)
+
+| Suite (Qwen1.5-MoE, GTX 1660 Ti 6G) | Res | MoE | Scan | H2D/tok | Decode | Speedup | NIAH |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `v0.9.2` INT8 Dense (32K base) | 0/24 | 701 | 100% | ~2930 MiB | 3.56 t/s | 1.00x | PASS |
+| **M1** INT4 Dense (32K) | 1/24 | 716 | 100% | 1555.1 MiB | 6.10 t/s | 1.71x | PASS |
+| **M2-A** Promote-Only (32K) | 5/24 | 716 | 100% | 1284.7 MiB | 7.01 t/s | 1.97x | PASS |
+| **M2-B** Rebalance Dense (32K) | 24/24 | 452 | 100% | **0.0 MiB** | 20.15 t/s | 5.66x | PASS |
+| **M3** Zero-Borrow Offload K=64 | 5/24 | 608 | 6.7% | **85.0 MiB** | **20.84 t/s** | 5.85x | **PASS** |
+| **M3** Full-Resident Sparse K=128 | 24/24 | 452 | 13.3% | **0.0 MiB** | 26.38 t/s | 7.41x | **PASS** |
+| **M3** Full-Resident Sparse K=64 | 24/24 | 452 | 6.7% | **0.0 MiB** | **26.95 t/s** | **7.57x** | **PASS** |
+| 64K YaRN 2x Dense (retries=0) | 14/24 | 268 | 100% | 1352.2 MiB | 5.79 t/s | 1.00x | N/A* |
+| **64K YaRN 2x Hybrid K=128** | 14/24 | 268 | 6.7% | **89.6 MiB** | **19.90 t/s** | **3.44x** | N/A* |
+| **64K YaRN 2x Hybrid K=64** | 14/24 | 268 | 3.3% | **44.6 MiB** | 18.20 t/s | 3.14x | N/A* |
+
+<sub>*Qwen1.5-MoE-A2.7B-Chat is trained to 32K; under training-free YaRN 2x extrapolation at 61.5K, both 100% Dense and Sparse emit EOS right after prefill, so 64K decode speed is measured with steady-state `ignore_eos` stepping.</sub>
+
+```python
+from elastic_pin import (
+    ElasticKVCache, load_elastic_moe, prefill_chunked, rebalance_moe_kv
+)
+
+model, moe_cache = load_elastic_moe(
+    "Qwen/Qwen1.5-MoE-A2.7B-Chat",
+    quant="nf4", quant_non_experts="shared_attn", kv_reserve_mb=720.0,
+)
+with ElasticKVCache.auto_configure(
+    model, max_seq_len=32768, kv_quant="int4", kv_group_size=64, fused_decode=True
+) as kv:
+    out = prefill_chunked(model, input_ids, kv, chunk_size=512)
+    rebalance_moe_kv(moe_cache, kv, model=model, min_moe_slots=256)
+    kv.enable_sparse_decode(page_size=32, top_k_pages=64, sink_pages=4, recent_pages=16)
+```
+
+```bash
+# Reproduce v0.9.3 32K NIAH, 32K zero-borrow offload, 64K YaRN hybrid & chart
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONPATH=python \
+  python scripts/bench_v093_long_context.py --output-json results/v093_long_context.json
+python scripts/plot_v093_long_context.py
+```
+
 ## 32K Long-Context MoE, INT8 Fused KV & Auto-Probed Prefill (`v0.9.2`)
 
 `v0.9.2` unlocks **32K-context 14.3B MoE inference on a single 6 GiB consumer GPU** by combining **INT8 Elastic KV offloading with a native CUDA Fused Flash-Decoding kernel** (`libelasticpin_kernels.so`), **VRAM-aware `ElasticKVCache.auto_configure()`**, **batched-miss scratch slot protection**, and **hardware-agnostic auto-probed prefill GEMM dispatch** (with a direct `NF4 -> FP32` Triton dequantizer at **`234.6 GB/s`**, `1.83x` faster than `FP16 + .float()`).
