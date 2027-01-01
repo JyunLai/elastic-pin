@@ -831,6 +831,413 @@ __global__ void kv_int4_flash_decode_f16_kernel(
     }
 }
 
+
+__device__ __forceinline__ float warp_reduce_max_m3(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+template <int MAX_E>
+__global__ void kv_page_minmax_update_f16_kernel(
+    const __half* __restrict__ k_f16,
+    int64_t k_stride_b,
+    int64_t k_stride_h,
+    int64_t k_stride_n,
+    int8_t* __restrict__ minmax_i8,
+    __half* __restrict__ scales_f16,
+    int batch_size,
+    int num_kv_heads,
+    int head_dim,
+    int old_len,
+    int new_len,
+    int page_size,
+    int first_page
+) {
+    const int p = first_page + static_cast<int>(blockIdx.x);
+    const int bh = static_cast<int>(blockIdx.y);
+    const int lane = threadIdx.x & 31;
+
+    const int b = bh / num_kv_heads;
+    const int h = bh - b * num_kv_heads;
+
+    const int t_page_base = p * page_size;
+    const int t0 = (old_len > t_page_base) ? old_len : t_page_base;
+    const int total_end = old_len + new_len;
+    const int t1 = (total_end < (t_page_base + page_size)) ? total_end : (t_page_base + page_size);
+    if (t0 >= t1) return;
+
+    const size_t bh_total = static_cast<size_t>(batch_size) * static_cast<size_t>(num_kv_heads);
+    const size_t page_bh_idx = static_cast<size_t>(p) * bh_total + static_cast<size_t>(bh);
+    int8_t* min_row = minmax_i8 + (page_bh_idx * 2u) * static_cast<size_t>(head_dim);
+    int8_t* max_row = min_row + static_cast<size_t>(head_dim);
+
+    float cmin[MAX_E];
+    float cmax[MAX_E];
+    const bool is_fresh = (t0 == t_page_base);
+    if (is_fresh) {
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            cmin[e] = INFINITY;
+            cmax[e] = -INFINITY;
+        }
+    } else {
+        const float old_scale = __half2float(scales_f16[page_bh_idx]);
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            const int d = lane + e * 32;
+            if (d < head_dim) {
+                cmin[e] = static_cast<float>(min_row[d]) * old_scale;
+                cmax[e] = static_cast<float>(max_row[d]) * old_scale;
+            } else {
+                cmin[e] = 0.0f;
+                cmax[e] = 0.0f;
+            }
+        }
+    }
+
+    const __half* k_bh = k_f16 + static_cast<int64_t>(b) * k_stride_b + static_cast<int64_t>(h) * k_stride_h;
+    for (int t = t0; t < t1; ++t) {
+        const __half* k_tok = k_bh + static_cast<int64_t>(t - old_len) * k_stride_n;
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            const int d = lane + e * 32;
+            if (d < head_dim) {
+                const float v = __half2float(__ldg(k_tok + d));
+                cmin[e] = fminf(cmin[e], v);
+                cmax[e] = fmaxf(cmax[e], v);
+            }
+        }
+    }
+
+    float local_abs = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < MAX_E; ++e) {
+        const int d = lane + e * 32;
+        if (d < head_dim) {
+            local_abs = fmaxf(local_abs, fmaxf(fabsf(cmin[e]), fabsf(cmax[e])));
+        }
+    }
+    const float page_abs = warp_reduce_max_m3(local_abs);
+    const float new_scale = fmaxf(page_abs / 127.0f, 1.0e-6f);
+    const float inv_scale = 1.0f / new_scale;
+
+    if (lane == 0) {
+        scales_f16[page_bh_idx] = __float2half(new_scale);
+    }
+    #pragma unroll
+    for (int e = 0; e < MAX_E; ++e) {
+        const int d = lane + e * 32;
+        if (d < head_dim) {
+            int qmin = static_cast<int>(floorf(cmin[e] * inv_scale));
+            int qmax = static_cast<int>(ceilf(cmax[e] * inv_scale));
+            if (qmin < -127) qmin = -127;
+            if (qmin > 127) qmin = 127;
+            if (qmax < -127) qmax = -127;
+            if (qmax > 127) qmax = 127;
+            min_row[d] = static_cast<int8_t>(qmin);
+            max_row[d] = static_cast<int8_t>(qmax);
+        }
+    }
+}
+
+template <int MAX_E>
+__global__ void kv_quest_score_pages_i8_kernel(
+    const __half* __restrict__ q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const int8_t* __restrict__ minmax_i8,
+    const __half* __restrict__ scales_f16,
+    float* __restrict__ scores_f32,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int num_pages,
+    int head_dim,
+    int sink_pages,
+    int recent_pages
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int p = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id;
+    if (p >= num_pages) return;
+
+    const int bh_kv = static_cast<int>(blockIdx.y);
+    const int b = bh_kv / num_kv_heads;
+    const int hkv = bh_kv - b * num_kv_heads;
+    const size_t score_idx = static_cast<size_t>(bh_kv) * static_cast<size_t>(num_pages) + static_cast<size_t>(p);
+
+    if (p < sink_pages || p >= (num_pages - recent_pages)) {
+        if (lane == 0) {
+            scores_f32[score_idx] = 1.0e30f;
+        }
+        return;
+    }
+
+    const size_t bh_total = static_cast<size_t>(batch_size) * static_cast<size_t>(num_kv_heads);
+    const size_t page_bh_idx = static_cast<size_t>(p) * bh_total + static_cast<size_t>(bh_kv);
+    const float p_scale = __half2float(__ldg(scales_f16 + page_bh_idx));
+    const int8_t* min_row = minmax_i8 + (page_bh_idx * 2u) * static_cast<size_t>(head_dim);
+    const int8_t* max_row = min_row + static_cast<size_t>(head_dim);
+
+    float vmin[MAX_E];
+    float vmax[MAX_E];
+    #pragma unroll
+    for (int e = 0; e < MAX_E; ++e) {
+        const int d = lane + e * 32;
+        if (d < head_dim) {
+            vmin[e] = static_cast<float>(__ldg(min_row + d));
+            vmax[e] = static_cast<float>(__ldg(max_row + d));
+        } else {
+            vmin[e] = 0.0f;
+            vmax[e] = 0.0f;
+        }
+    }
+
+    const int gqa_group = num_q_heads / num_kv_heads;
+    float best_score = -INFINITY;
+    for (int g = 0; g < gqa_group; ++g) {
+        const int hq = hkv * gqa_group + g;
+        const __half* q_row = q_f16 + static_cast<int64_t>(b) * q_stride_b + static_cast<int64_t>(hq) * q_stride_h;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            const int d = lane + e * 32;
+            if (d < head_dim) {
+                const float qv = __half2float(__ldg(q_row + d));
+                dot += fmaxf(qv * vmin[e], qv * vmax[e]);
+            }
+        }
+        const float s = warp_reduce_sum(dot) * p_scale;
+        best_score = fmaxf(best_score, s);
+    }
+
+    if (lane == 0) {
+        scores_f32[score_idx] = best_score;
+    }
+}
+
+template <int GROUP_SIZE, int MAX_K>
+__global__ void kv_int4_sparse_flash_decode_f16_kernel(
+    const __half* __restrict__ q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const uint8_t* __restrict__ kv_u8,
+    const int64_t* __restrict__ page_indices,
+    __half2* __restrict__ out_h2,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_acc,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int seq_len,
+    int num_selected_pages,
+    int page_size,
+    int head_dim,
+    size_t params_off_bytes,
+    size_t token_bytes,
+    float softmax_scale,
+    int num_splits
+) {
+    const int bh = static_cast<int>(blockIdx.x);
+    const int split_idx = static_cast<int>(blockIdx.y);
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const int b = bh / num_q_heads;
+    const int hq = bh - b * num_q_heads;
+    const int gqa_group = num_q_heads / num_kv_heads;
+    const int hkv = hq / gqa_group;
+    const int bh_kv_stride = batch_size * num_kv_heads;
+    const int r_k = b * num_kv_heads + hkv;
+    const int r_v = bh_kv_stride + r_k;
+
+    const int d_h2 = head_dim >> 1;
+    const int groups_per_row = head_dim / GROUP_SIZE;
+
+    const int total_virt = num_selected_pages * page_size;
+    const int virt_per_split = (total_virt + num_splits - 1) / num_splits;
+    const int v_start = split_idx * virt_per_split;
+    int v_end = v_start + virt_per_split;
+    if (v_end > total_virt) v_end = total_virt;
+
+    if (v_start >= v_end) {
+        if (num_splits > 1 && warp_id == 0 && lane == 0) {
+            const size_t slot = static_cast<size_t>(bh) * static_cast<size_t>(num_splits) + static_cast<size_t>(split_idx);
+            partial_m[slot] = -INFINITY;
+            partial_l[slot] = 0.0f;
+        }
+        return;
+    }
+
+    const __half2* q_row_h2 = reinterpret_cast<const __half2*>(q_f16 + b * q_stride_b + hq * q_stride_h);
+    float q0[MAX_K], q1[MAX_K];
+    float a0[MAX_K], a1[MAX_K];
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        const int i = lane + k * 32;
+        if (i < d_h2) {
+            const float2 f = __half22float2(__ldg(q_row_h2 + i));
+            q0[k] = f.x * softmax_scale;
+            q1[k] = f.y * softmax_scale;
+        } else {
+            q0[k] = 0.0f;
+            q1[k] = 0.0f;
+        }
+        a0[k] = 0.0f;
+        a1[k] = 0.0f;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    const size_t k_row_off = static_cast<size_t>(r_k) * static_cast<size_t>(d_h2);
+    const size_t v_row_off = static_cast<size_t>(r_v) * static_cast<size_t>(d_h2);
+    const size_t k_param_off = static_cast<size_t>(r_k) * static_cast<size_t>(groups_per_row);
+    const size_t v_param_off = static_cast<size_t>(r_v) * static_cast<size_t>(groups_per_row);
+    const int64_t* page_row = page_indices + static_cast<size_t>(r_k) * static_cast<size_t>(num_selected_pages);
+
+    for (int v = v_start + warp_id; v < v_end; v += kWarpsPerBlock) {
+        const int p_slot = v / page_size;
+        const int p_off = v - p_slot * page_size;
+        const int t = static_cast<int>(__ldg(page_row + p_slot)) * page_size + p_off;
+        if (t < 0 || t >= seq_len) continue;
+
+        const uint8_t* tok_base = kv_u8 + static_cast<size_t>(t) * token_bytes;
+        const uint8_t* k_u8 = tok_base + k_row_off;
+        const uint8_t* v_u8 = tok_base + v_row_off;
+        const __half2* params_base = reinterpret_cast<const __half2*>(tok_base + params_off_bytes);
+        const __half2* k_params = params_base + k_param_off;
+        const __half2* v_params = params_base + v_param_off;
+
+        float dot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            const int i = lane + k * 32;
+            if (i < d_h2) {
+                const int g = (GROUP_SIZE == 64) ? k : (i >> 4);
+                const uint8_t pk = __ldg(k_u8 + i);
+                const float2 kp = __half22float2(__ldg(k_params + g));
+                const float k0 = fmaf(static_cast<float>(pk & 0xFu), kp.x, kp.y);
+                const float k1 = fmaf(static_cast<float>((pk >> 4) & 0xFu), kp.x, kp.y);
+                dot = fmaf(q0[k], k0, dot);
+                dot = fmaf(q1[k], k1, dot);
+            }
+        }
+        const float score = warp_reduce_sum(dot);
+
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+        const float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+
+        #pragma unroll
+        for (int k = 0; k < MAX_K; ++k) {
+            const int i = lane + k * 32;
+            if (i < d_h2) {
+                const int g = (GROUP_SIZE == 64) ? k : (i >> 4);
+                const uint8_t pv_b = __ldg(v_u8 + i);
+                const float2 vp = __half22float2(__ldg(v_params + g));
+                const float ps = p * vp.x;
+                const float pm = p * vp.y;
+                a0[k] = fmaf(ps, static_cast<float>(pv_b & 0xFu), fmaf(a0[k], alpha, pm));
+                a1[k] = fmaf(ps, static_cast<float>((pv_b >> 4) & 0xFu), fmaf(a1[k], alpha, pm));
+            }
+        }
+    }
+
+    __shared__ float sm_m[kWarpsPerBlock];
+    __shared__ float sm_l[kWarpsPerBlock];
+    __shared__ float sm_acc[kWarpsPerBlock][256];
+
+    if (lane == 0) {
+        sm_m[warp_id] = m_i;
+        sm_l[warp_id] = l_i;
+    }
+    #pragma unroll
+    for (int k = 0; k < MAX_K; ++k) {
+        const int i = lane + k * 32;
+        if (i < d_h2) {
+            const int base = i << 1;
+            sm_acc[warp_id][base + 0] = a0[k];
+            sm_acc[warp_id][base + 1] = a1[k];
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float m_blk = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < kWarpsPerBlock; ++w) {
+            if (sm_l[w] > 0.0f) {
+                m_blk = fmaxf(m_blk, sm_m[w]);
+            }
+        }
+        float w_scale[kWarpsPerBlock];
+        float l_blk = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarpsPerBlock; ++w) {
+            if (sm_l[w] > 0.0f) {
+                w_scale[w] = expf(sm_m[w] - m_blk);
+                l_blk += sm_l[w] * w_scale[w];
+            } else {
+                w_scale[w] = 0.0f;
+            }
+        }
+
+        if (num_splits == 1) {
+            const float inv_l = (l_blk > 0.0f) ? (1.0f / l_blk) : 0.0f;
+            __half2* dst_row = out_h2 + static_cast<size_t>(bh) * static_cast<size_t>(d_h2);
+            #pragma unroll
+            for (int k = 0; k < MAX_K; ++k) {
+                const int i = lane + k * 32;
+                if (i < d_h2) {
+                    const int base = i << 1;
+                    float o0 = 0.0f, o1 = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < kWarpsPerBlock; ++w) {
+                        const float ws = w_scale[w];
+                        if (ws != 0.0f) {
+                            o0 = fmaf(sm_acc[w][base + 0], ws, o0);
+                            o1 = fmaf(sm_acc[w][base + 1], ws, o1);
+                        }
+                    }
+                    dst_row[i] = __floats2half2_rn(o0 * inv_l, o1 * inv_l);
+                }
+            }
+        } else {
+            const size_t slot = static_cast<size_t>(bh) * static_cast<size_t>(num_splits) + static_cast<size_t>(split_idx);
+            if (lane == 0) {
+                partial_m[slot] = m_blk;
+                partial_l[slot] = l_blk;
+            }
+            float* dst_acc = partial_acc + slot * static_cast<size_t>(head_dim);
+            #pragma unroll
+            for (int k = 0; k < MAX_K; ++k) {
+                const int i = lane + k * 32;
+                if (i < d_h2) {
+                    const int base = i << 1;
+                    float o0 = 0.0f, o1 = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < kWarpsPerBlock; ++w) {
+                        const float ws = w_scale[w];
+                        if (ws != 0.0f) {
+                            o0 = fmaf(sm_acc[w][base + 0], ws, o0);
+                            o1 = fmaf(sm_acc[w][base + 1], ws, o1);
+                        }
+                    }
+                    dst_acc[base + 0] = o0;
+                    dst_acc[base + 1] = o1;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -1232,6 +1639,216 @@ int ep_kv_int4_flash_decode_f16(
                 kv_u8, reinterpret_cast<__half2*>(out_f16),
                 partial_m, partial_l, partial_acc,
                 batch_size, num_q_heads, num_kv_heads, seq_len, head_dim,
+                static_cast<size_t>(params_off_bytes), static_cast<size_t>(token_bytes),
+                softmax_scale, num_splits
+            );
+        }
+    }
+
+    if (num_splits > 1) {
+        const int d_u2 = head_dim >> 2;
+        kv_int8_flash_decode_reduce_kernel<<<bh_total, 32, 0, stream>>>(
+            partial_m, partial_l, partial_acc,
+            reinterpret_cast<uint2*>(out_f16),
+            head_dim, d_u2, num_splits
+        );
+    }
+    return 0;
+}
+
+
+int ep_kv_page_minmax_update_f16(
+    const void* k_f16,
+    int64_t k_stride_b,
+    int64_t k_stride_h,
+    int64_t k_stride_n,
+    int8_t* minmax_i8,
+    void* scales_f16,
+    int batch_size,
+    int num_kv_heads,
+    int head_dim,
+    int old_len,
+    int new_len,
+    int page_size,
+    int cap_pages,
+    void* cuda_stream
+) {
+    if (new_len <= 0) return 0;
+    if (batch_size <= 0 || num_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 || page_size <= 0 || old_len < 0) {
+        return -1;
+    }
+    const int first_page = old_len / page_size;
+    const int last_page = (old_len + new_len - 1) / page_size;
+    if (last_page >= cap_pages) return -2;
+
+    const int num_touched = last_page - first_page + 1;
+    const dim3 grid(num_touched, batch_size * num_kv_heads);
+    const dim3 block(32);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+
+    if (head_dim <= 128) {
+        kv_page_minmax_update_f16_kernel<4><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __half*>(k_f16),
+            k_stride_b, k_stride_h, k_stride_n,
+            minmax_i8,
+            reinterpret_cast<__half*>(scales_f16),
+            batch_size, num_kv_heads, head_dim, old_len, new_len, page_size, first_page
+        );
+    } else {
+        kv_page_minmax_update_f16_kernel<8><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __half*>(k_f16),
+            k_stride_b, k_stride_h, k_stride_n,
+            minmax_i8,
+            reinterpret_cast<__half*>(scales_f16),
+            batch_size, num_kv_heads, head_dim, old_len, new_len, page_size, first_page
+        );
+    }
+    return 0;
+}
+
+int ep_kv_quest_score_pages_i8(
+    const void* q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const int8_t* minmax_i8,
+    const void* scales_f16,
+    float* scores_f32,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int num_pages,
+    int head_dim,
+    int sink_pages,
+    int recent_pages,
+    void* cuda_stream
+) {
+    if (num_pages <= 0) return 0;
+    if (batch_size <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0 || head_dim > 256) {
+        return -1;
+    }
+    if ((num_q_heads % num_kv_heads) != 0) return -2;
+
+    const dim3 grid((num_pages + kWarpsPerBlock - 1) / kWarpsPerBlock, batch_size * num_kv_heads);
+    const dim3 block(kWarpsPerBlock * 32);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+
+    if (head_dim <= 128) {
+        kv_quest_score_pages_i8_kernel<4><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __half*>(q_f16),
+            q_stride_b, q_stride_h,
+            minmax_i8,
+            reinterpret_cast<const __half*>(scales_f16),
+            scores_f32,
+            batch_size, num_q_heads, num_kv_heads, num_pages, head_dim, sink_pages, recent_pages
+        );
+    } else {
+        kv_quest_score_pages_i8_kernel<8><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const __half*>(q_f16),
+            q_stride_b, q_stride_h,
+            minmax_i8,
+            reinterpret_cast<const __half*>(scales_f16),
+            scores_f32,
+            batch_size, num_q_heads, num_kv_heads, num_pages, head_dim, sink_pages, recent_pages
+        );
+    }
+    return 0;
+}
+
+int ep_kv_int4_sparse_flash_decode_f16(
+    const void* q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const uint8_t* kv_u8,
+    const int64_t* page_indices,
+    void* out_f16,
+    float* workspace_f32,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int seq_len,
+    int num_selected_pages,
+    int page_size,
+    int head_dim,
+    int group_size,
+    int64_t params_off_bytes,
+    int64_t token_bytes,
+    float softmax_scale,
+    int max_splits,
+    void* cuda_stream
+) {
+    if (batch_size <= 0 || num_q_heads <= 0 || num_kv_heads <= 0 || seq_len <= 0 ||
+        num_selected_pages <= 0 || page_size <= 0 || head_dim <= 0) {
+        return -1;
+    }
+    if ((num_q_heads % num_kv_heads) != 0) return -1;
+    if ((group_size != 32 && group_size != 64) || (head_dim % group_size) != 0 || head_dim > 256) return -1;
+    if ((q_stride_b & 1) != 0 || (q_stride_h & 1) != 0) return -1;
+    if ((reinterpret_cast<uintptr_t>(q_f16) & 3) != 0 ||
+        (reinterpret_cast<uintptr_t>(kv_u8) & 3) != 0 ||
+        (reinterpret_cast<uintptr_t>(out_f16) & 7) != 0) {
+        return -1;
+    }
+    if ((params_off_bytes & 3) != 0 || (token_bytes & 3) != 0) return -1;
+
+    const int bh_total = batch_size * num_q_heads;
+    const int total_virt = num_selected_pages * page_size;
+    int num_splits = 1;
+    if (max_splits > 1 && total_virt >= 128) {
+        const int target_splits = (total_virt + 127) / 128;
+        const int sm_target = (bh_total < 64) ? (64 / bh_total + 1) : 2;
+        num_splits = target_splits < sm_target ? target_splits : sm_target;
+        if (total_virt >= 2048) {
+            const int long_splits = (total_virt + 511) / 512;
+            if (long_splits > num_splits) num_splits = long_splits;
+        }
+        if (num_splits > max_splits) num_splits = max_splits;
+        if (num_splits < 1) num_splits = 1;
+    }
+
+    float* partial_m = workspace_f32;
+    float* partial_l = workspace_f32 + static_cast<size_t>(bh_total) * static_cast<size_t>(num_splits);
+    float* partial_acc = partial_l + static_cast<size_t>(bh_total) * static_cast<size_t>(num_splits);
+
+    const dim3 grid(bh_total, num_splits);
+    const dim3 block(kWarpsPerBlock * 32);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+
+    if (group_size == 64) {
+        if (head_dim <= 128) {
+            kv_int4_sparse_flash_decode_f16_kernel<64, 2><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __half*>(q_f16), q_stride_b, q_stride_h,
+                kv_u8, page_indices, reinterpret_cast<__half2*>(out_f16),
+                partial_m, partial_l, partial_acc,
+                batch_size, num_q_heads, num_kv_heads, seq_len, num_selected_pages, page_size, head_dim,
+                static_cast<size_t>(params_off_bytes), static_cast<size_t>(token_bytes),
+                softmax_scale, num_splits
+            );
+        } else {
+            kv_int4_sparse_flash_decode_f16_kernel<64, 4><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __half*>(q_f16), q_stride_b, q_stride_h,
+                kv_u8, page_indices, reinterpret_cast<__half2*>(out_f16),
+                partial_m, partial_l, partial_acc,
+                batch_size, num_q_heads, num_kv_heads, seq_len, num_selected_pages, page_size, head_dim,
+                static_cast<size_t>(params_off_bytes), static_cast<size_t>(token_bytes),
+                softmax_scale, num_splits
+            );
+        }
+    } else {
+        if (head_dim <= 128) {
+            kv_int4_sparse_flash_decode_f16_kernel<32, 2><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __half*>(q_f16), q_stride_b, q_stride_h,
+                kv_u8, page_indices, reinterpret_cast<__half2*>(out_f16),
+                partial_m, partial_l, partial_acc,
+                batch_size, num_q_heads, num_kv_heads, seq_len, num_selected_pages, page_size, head_dim,
+                static_cast<size_t>(params_off_bytes), static_cast<size_t>(token_bytes),
+                softmax_scale, num_splits
+            );
+        } else {
+            kv_int4_sparse_flash_decode_f16_kernel<32, 4><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const __half*>(q_f16), q_stride_b, q_stride_h,
+                kv_u8, page_indices, reinterpret_cast<__half2*>(out_f16),
+                partial_m, partial_l, partial_acc,
+                batch_size, num_q_heads, num_kv_heads, seq_len, num_selected_pages, page_size, head_dim,
                 static_cast<size_t>(params_off_bytes), static_cast<size_t>(token_bytes),
                 softmax_scale, num_splits
             );

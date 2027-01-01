@@ -25,6 +25,9 @@ _EP_KV_INT8_FLASH_DECODE_F16 = None
 _EP_KV_INT4_PACK_F16 = None
 _EP_KV_INT4_UNPACK_F16 = None
 _EP_KV_INT4_FLASH_DECODE_F16 = None
+_EP_KV_PAGE_MINMAX_UPDATE_F16: Optional[Any] = None
+_EP_KV_QUEST_SCORE_PAGES_I8: Optional[Any] = None
+_EP_KV_INT4_SPARSE_FLASH_DECODE_F16: Optional[Any] = None
 _GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
@@ -36,7 +39,7 @@ def _current_cuda_stream_ptr(device: torch.device) -> int:
 
 def _load_kv_cuda_kernels() -> bool:
     global _KV_CUDA_CHECKED, _EP_KV_INT8_PACK_F16, _EP_KV_INT8_UNPACK_F16, _EP_KV_INT8_FLASH_DECODE_F16
-    global _EP_KV_INT4_PACK_F16, _EP_KV_INT4_UNPACK_F16, _EP_KV_INT4_FLASH_DECODE_F16
+    global _EP_KV_INT4_PACK_F16, _EP_KV_INT4_UNPACK_F16, _EP_KV_INT4_FLASH_DECODE_F16, _EP_KV_PAGE_MINMAX_UPDATE_F16, _EP_KV_QUEST_SCORE_PAGES_I8, _EP_KV_INT4_SPARSE_FLASH_DECODE_F16
     if _KV_CUDA_CHECKED:
         return _EP_KV_INT8_PACK_F16 is not None
     _KV_CUDA_CHECKED = True
@@ -122,9 +125,42 @@ def _load_kv_cuda_kernels() -> bool:
         _EP_KV_INT8_PACK_F16 = fn_pack
         _EP_KV_INT8_UNPACK_F16 = fn_unpack
         _EP_KV_INT8_FLASH_DECODE_F16 = fn_flash
+        fn_mm = getattr(lib, "ep_kv_page_minmax_update_f16", None)
+        if fn_mm is not None:
+            fn_mm.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            fn_mm.restype = ctypes.c_int
+
+        fn_qsc = getattr(lib, "ep_kv_quest_score_pages_i8", None)
+        if fn_qsc is not None:
+            fn_qsc.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            fn_qsc.restype = ctypes.c_int
+
+        fn_sp4 = getattr(lib, "ep_kv_int4_sparse_flash_decode_f16", None)
+        if fn_sp4 is not None:
+            fn_sp4.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_float, ctypes.c_int, ctypes.c_void_p,
+            ]
+            fn_sp4.restype = ctypes.c_int
+
         _EP_KV_INT4_PACK_F16 = fn_pack4
         _EP_KV_INT4_UNPACK_F16 = fn_unpack4
         _EP_KV_INT4_FLASH_DECODE_F16 = fn_flash4
+        _EP_KV_PAGE_MINMAX_UPDATE_F16 = fn_mm
+        _EP_KV_QUEST_SCORE_PAGES_I8 = fn_qsc
+        _EP_KV_INT4_SPARSE_FLASH_DECODE_F16 = fn_sp4
         return True
     except Exception:
         _EP_KV_INT8_PACK_F16 = None
@@ -133,6 +169,9 @@ def _load_kv_cuda_kernels() -> bool:
         _EP_KV_INT4_PACK_F16 = None
         _EP_KV_INT4_UNPACK_F16 = None
         _EP_KV_INT4_FLASH_DECODE_F16 = None
+        _EP_KV_PAGE_MINMAX_UPDATE_F16 = None
+        _EP_KV_QUEST_SCORE_PAGES_I8 = None
+        _EP_KV_INT4_SPARSE_FLASH_DECODE_F16 = None
         return False
 
 
@@ -409,9 +448,9 @@ def _unpack_kv_int4(
 
 
 class _FusedInt8KVHandle:
-    """Zero-unpack token-major INT8 KV reference passed from ElasticKVCache.update to elastic_int8 attention."""
+    """Zero-unpack token-major INT8/INT4 KV reference passed from ElasticKVCache.update to elastic_int8 attention."""
 
-    __slots__ = ("cache", "layer_idx", "kv_u8", "seq_len", "slot", "_consumed")
+    __slots__ = ("cache", "layer_idx", "kv_u8", "seq_len", "slot", "is_sparse_offload", "_consumed")
 
     def __init__(
         self,
@@ -420,12 +459,14 @@ class _FusedInt8KVHandle:
         kv_u8: torch.Tensor,
         seq_len: int,
         slot: Optional[int],
+        is_sparse_offload: bool = False,
     ) -> None:
         self.cache = cache
         self.layer_idx = layer_idx
         self.kv_u8 = kv_u8
         self.seq_len = seq_len
         self.slot = slot
+        self.is_sparse_offload = bool(is_sparse_offload)
         self._consumed = False
 
     def mark_consumed(self) -> None:
@@ -435,6 +476,8 @@ class _FusedInt8KVHandle:
 
     def materialize_fp16(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fallback materialization into FP16 [B, H, S, D] when fused decode cannot be used."""
+        if self.is_sparse_offload:
+            return self.cache.get_layer_kv(self.layer_idx)
         active = self.cache._ensure_active_kv(self.seq_len)
         self.cache._unpack_kv_quant(self.kv_u8[: self.seq_len], active, dst_offset=0)
         self.mark_consumed()
@@ -469,13 +512,23 @@ def elastic_int8_attention_forward(
             and not getattr(module, "training", False)
             and not kwargs.get("output_attentions", False)
         ):
-            out = handle.cache._run_fused_int8_decode(
-                query,
-                handle.kv_u8,
-                handle.seq_len,
-                float(scaling),
-                slot=handle.slot,
-            )
+            if handle.is_sparse_offload:
+                out = handle.cache._run_sparse_offload_decode(
+                    query,
+                    handle.layer_idx,
+                    handle.kv_u8,
+                    handle.seq_len,
+                    float(scaling),
+                )
+            else:
+                out = handle.cache._run_fused_int8_decode(
+                    query,
+                    handle.kv_u8,
+                    handle.seq_len,
+                    float(scaling),
+                    slot=handle.slot,
+                    layer_idx=handle.layer_idx,
+                )
             if out is not None:
                 handle._consumed = True
                 return out, None
@@ -651,6 +704,13 @@ class ElasticKVCache(Cache):
         enable_bg_daemon: bool = True,
         prepin_pace_burst: int = 2,
         prepin_pace_delay_us: int = 1000,
+        sparse_decode: bool = False,
+        kv_page_size: int = 32,
+        sparse_top_k_pages: int = 128,
+        sparse_sink_pages: int = 4,
+        sparse_recent_pages: int = 16,
+        sparse_min_seq_len: int = 2048,
+        sparse_offload_fetch: bool = True,
     ) -> None:
         if backend not in ("elastic_pin", "cpu_pageable"):
             raise ValueError(f"Unsupported backend={backend!r}; expected 'elastic_pin' or 'cpu_pageable'")
@@ -682,6 +742,24 @@ class ElasticKVCache(Cache):
         self._enable_bg_daemon = bool(enable_bg_daemon)
         self._prepin_pace_burst = int(prepin_pace_burst)
         self._prepin_pace_delay_us = int(prepin_pace_delay_us)
+
+        self.sparse_decode = bool(sparse_decode)
+        self.kv_page_size = max(1, int(kv_page_size))
+        self.sparse_top_k_pages = max(1, int(sparse_top_k_pages))
+        self.sparse_sink_pages = max(0, int(sparse_sink_pages))
+        self.sparse_recent_pages = max(0, int(sparse_recent_pages))
+        self.sparse_min_seq_len = max(1, int(sparse_min_seq_len))
+        self.sparse_offload_fetch = bool(sparse_offload_fetch)
+        self._page_minmax_i8: Dict[int, torch.Tensor] = {}
+        self._page_scales_f16: Dict[int, torch.Tensor] = {}
+        self._page_cap_pages: int = 0
+        self._quest_scores_f32: Optional[torch.Tensor] = None
+        self._sparse_compact_buf: Optional[torch.Tensor] = None
+        self._sparse_compact_use_ev: Optional[torch.cuda.Event] = None
+        self.sparse_decode_calls: int = 0
+        self.sparse_offload_fetches: int = 0
+        self.sparse_offload_pages_fetched: int = 0
+        self.sparse_offload_pages_total: int = 0
 
         self._offloaded_layer_ids: List[int] = list(range(self.resident_layers, self.num_layers))
         self._offload_pos_of: Dict[int, int] = {
@@ -1152,6 +1230,368 @@ class ElasticKVCache(Cache):
         consume_ev.record(torch.cuda.current_stream(self._device))
         self._raw_consume_events[slot] = consume_ev
 
+    def _sparse_budget_pages(self, num_pages: int) -> int:
+        forced = min(num_pages, self.sparse_sink_pages + self.sparse_recent_pages)
+        return min(num_pages, max(forced, self.sparse_top_k_pages))
+
+    def _will_use_sparse_offload(self, layer_idx: int) -> bool:
+        if not (
+            self.sparse_decode
+            and self.sparse_offload_fetch
+            and self.fused_decode
+            and self.kv_quant == "int4"
+            and layer_idx >= self.resident_layers
+            and layer_idx in self._page_minmax_i8
+        ):
+            return False
+        if not _KV_CUDA_CHECKED:
+            _load_kv_cuda_kernels()
+        if _EP_KV_QUEST_SCORE_PAGES_I8 is None or _EP_KV_INT4_FLASH_DECODE_F16 is None:
+            return False
+        old_len = self.layers[layer_idx]._seq_len
+        if old_len < self.sparse_min_seq_len:
+            return False
+        num_pages = (old_len + self.kv_page_size - 1) // self.kv_page_size
+        return self._sparse_budget_pages(num_pages) < num_pages
+
+    def _ensure_page_index(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._page_cap_pages <= 0:
+            self._page_cap_pages = (self.max_seq_len + self.kv_page_size - 1) // self.kv_page_size
+        mm = self._page_minmax_i8.get(layer_idx)
+        sc = self._page_scales_f16.get(layer_idx)
+        if mm is None or sc is None:
+            mm = torch.zeros(
+                (self._page_cap_pages, self._batch_size, self._num_kv_heads, 2, self._head_dim),
+                dtype=torch.int8,
+                device=self._device,
+            )
+            sc = torch.zeros(
+                (self._page_cap_pages, self._batch_size, self._num_kv_heads),
+                dtype=torch.float16,
+                device=self._device,
+            )
+            self._page_minmax_i8[layer_idx] = mm
+            self._page_scales_f16[layer_idx] = sc
+        return mm, sc
+
+    def _update_page_index(self, layer_idx: int, key_states: torch.Tensor, old_len: int) -> None:
+        if not self.sparse_decode or self.kv_quant != "int4":
+            return
+        if not _KV_CUDA_CHECKED:
+            _load_kv_cuda_kernels()
+        if _EP_KV_PAGE_MINMAX_UPDATE_F16 is None:
+            return
+        if not key_states.is_cuda or key_states.dtype != torch.float16:
+            return
+        if key_states.stride(3) != 1:
+            key_states = key_states.contiguous()
+        new_len = int(key_states.shape[2])
+        if new_len <= 0:
+            return
+        mm, sc = self._ensure_page_index(layer_idx)
+        rc = _EP_KV_PAGE_MINMAX_UPDATE_F16(
+            key_states.data_ptr(),
+            int(key_states.stride(0)),
+            int(key_states.stride(1)),
+            int(key_states.stride(2)),
+            mm.data_ptr(),
+            sc.data_ptr(),
+            self._batch_size,
+            self._num_kv_heads,
+            self._head_dim,
+            int(old_len),
+            new_len,
+            self.kv_page_size,
+            self._page_cap_pages,
+            _current_cuda_stream_ptr(self._device),
+        )
+        if rc != 0:
+            raise RuntimeError(f"ep_kv_page_minmax_update_f16 failed with rc={rc} at layer={layer_idx}")
+
+    def _clear_page_index(self) -> None:
+        self._page_minmax_i8.clear()
+        self._page_scales_f16.clear()
+        self._page_cap_pages = 0
+        self._quest_scores_f32 = None
+        self._sparse_compact_buf = None
+        self._sparse_compact_use_ev = None
+
+    def enable_sparse_decode(
+        self,
+        *,
+        page_size: Optional[int] = None,
+        top_k_pages: Optional[int] = None,
+        sink_pages: Optional[int] = None,
+        recent_pages: Optional[int] = None,
+        min_seq_len: Optional[int] = None,
+        offload_fetch: Optional[bool] = None,
+        chunk_tokens: int = 1024,
+    ) -> int:
+        """Enable Quest-style sparse INT4 decoding, building page indices for any existing KV."""
+        if self.kv_quant != "int4":
+            raise ValueError(f"Sparse Quest decode currently requires kv_quant='int4', got {self.kv_quant!r}")
+        if not _KV_CUDA_CHECKED:
+            _load_kv_cuda_kernels()
+        if _EP_KV_PAGE_MINMAX_UPDATE_F16 is None or _EP_KV_QUEST_SCORE_PAGES_I8 is None or _EP_KV_INT4_SPARSE_FLASH_DECODE_F16 is None:
+            raise RuntimeError("Native M3 sparse KV CUDA kernels are not loaded in libelasticpin_kernels.so")
+
+        new_ps = self.kv_page_size if page_size is None else max(1, int(page_size))
+        if new_ps != self.kv_page_size:
+            self._clear_page_index()
+            self.kv_page_size = new_ps
+        if top_k_pages is not None:
+            self.sparse_top_k_pages = max(1, int(top_k_pages))
+        if sink_pages is not None:
+            self.sparse_sink_pages = max(0, int(sink_pages))
+        if recent_pages is not None:
+            self.sparse_recent_pages = max(0, int(recent_pages))
+        if min_seq_len is not None:
+            self.sparse_min_seq_len = max(1, int(min_seq_len))
+        if offload_fetch is not None:
+            self.sparse_offload_fetch = bool(offload_fetch)
+        self.sparse_decode = True
+
+        if not self._allocated:
+            return 0
+
+        self.synchronize()
+        self._page_cap_pages = (self.max_seq_len + self.kv_page_size - 1) // self.kv_page_size
+        ctok = max(self.kv_page_size, _align_up(max(1, int(chunk_tokens)), self.kv_page_size))
+        tmp_kv: Optional[torch.Tensor] = None
+        tmp_u8: Optional[torch.Tensor] = None
+        built_layers = 0
+        for lidx in range(self.num_layers):
+            seq_len = self.layers[lidx]._seq_len
+            if seq_len <= 0 or lidx in self._page_minmax_i8:
+                continue
+            if tmp_kv is None:
+                tmp_kv = torch.empty(
+                    (2, self._batch_size, self._num_kv_heads, ctok, self._head_dim),
+                    dtype=torch.float16,
+                    device=self._device,
+                )
+            self._ensure_page_index(lidx)
+            if lidx < self.resident_layers:
+                buf = self._resident_bufs[lidx]
+                for c0 in range(0, seq_len, ctok):
+                    c1 = min(c0 + ctok, seq_len)
+                    clen = c1 - c0
+                    self._unpack_kv_quant(buf[c0:c1], tmp_kv[:, :, :, :clen, :], dst_offset=0)
+                    self._update_page_index(lidx, tmp_kv[0, :, :, :clen, :], c0)
+            else:
+                if tmp_u8 is None:
+                    tmp_u8 = torch.empty((ctok, self._token_bytes), dtype=torch.uint8, device=self._device)
+                for c0 in range(0, seq_len, ctok):
+                    c1 = min(c0 + ctok, seq_len)
+                    clen = c1 - c0
+                    if self.backend == "elastic_pin":
+                        assert self.pool is not None
+                        self.pool.copy_to_device_async(
+                            self._layer_byte_offset(lidx) + c0 * self._token_bytes,
+                            clen * self._token_bytes,
+                            int(tmp_u8.data_ptr()),
+                            int(self.pool.h2d_stream_ptr),
+                        )
+                        self._h2d_stream.synchronize()
+                        self.pool.poll_events()
+                    else:
+                        host_pos = self._host_pos_of[lidx]
+                        tmp_u8[:clen].copy_(self._pageable_host[host_pos, c0:c1])
+                    self._unpack_kv_quant(tmp_u8[:clen], tmp_kv[:, :, :, :clen, :], dst_offset=0)
+                    self._update_page_index(lidx, tmp_kv[0, :, :, :clen, :], c0)
+            built_layers += 1
+        del tmp_kv, tmp_u8
+        # If all remaining offloaded layers will use sparse compact page fetch, free full-layer _raw_slots
+        if (
+            self._offloaded_layer_ids
+            and self.sparse_offload_fetch
+            and all(self._will_use_sparse_offload(l) for l in self._offloaded_layer_ids)
+        ):
+            self._prefetched_in_slot = [None, None]
+            self._h2d_done_events = [None, None]
+            self._raw_consume_events = [None, None]
+            self._raw_slots = [None, None]
+            torch.cuda.empty_cache()
+        return built_layers
+
+    def disable_sparse_decode(self, *, free_index: bool = False) -> None:
+        self.sparse_decode = False
+        if free_index:
+            self._clear_page_index()
+
+    def _run_sparse_offload_decode(
+        self,
+        query: torch.Tensor,
+        layer_idx: int,
+        new_tok_u8: torch.Tensor,
+        total_len: int,
+        softmax_scale: float,
+    ) -> Optional[torch.Tensor]:
+        if _EP_KV_QUEST_SCORE_PAGES_I8 is None or _EP_KV_INT4_FLASH_DECODE_F16 is None:
+            return None
+        mm = self._page_minmax_i8.get(layer_idx)
+        sc = self._page_scales_f16.get(layer_idx)
+        if mm is None or sc is None:
+            return None
+        old_len = total_len - 1
+        if old_len <= 0:
+            return None
+        if query.stride(3) != 1:
+            query = query.contiguous()
+        bsz, n_q_heads, _, head_dim = (
+            int(query.shape[0]),
+            int(query.shape[1]),
+            int(query.shape[2]),
+            int(query.shape[3]),
+        )
+        if bsz != self._batch_size or head_dim != self._head_dim or (n_q_heads % self._num_kv_heads) != 0:
+            return None
+
+        page_size = self.kv_page_size
+        num_pages = (old_len + page_size - 1) // page_size
+        k_budget = self._sparse_budget_pages(num_pages)
+        if k_budget >= num_pages:
+            return None
+
+        score_elems = bsz * self._num_kv_heads * num_pages
+        if self._quest_scores_f32 is None or self._quest_scores_f32.numel() < score_elems:
+            self._quest_scores_f32 = torch.empty(
+                (max(score_elems, bsz * self._num_kv_heads * max(1, self._page_cap_pages)),),
+                dtype=torch.float32,
+                device=self._device,
+            )
+        q_sb = 0 if bsz == 1 else int(query.stride(0))
+        q_sh = 0 if n_q_heads == 1 else int(query.stride(1))
+        rc = _EP_KV_QUEST_SCORE_PAGES_I8(
+            query.data_ptr(),
+            q_sb,
+            q_sh,
+            mm.data_ptr(),
+            sc.data_ptr(),
+            self._quest_scores_f32.data_ptr(),
+            bsz,
+            n_q_heads,
+            self._num_kv_heads,
+            num_pages,
+            head_dim,
+            min(self.sparse_sink_pages, num_pages),
+            min(self.sparse_recent_pages, num_pages),
+            _current_cuda_stream_ptr(self._device),
+        )
+        if rc != 0:
+            return None
+
+        scores = self._quest_scores_f32[:score_elems].view(bsz, self._num_kv_heads, num_pages)
+        valid_mask = scores < 1.0e20
+        valid_f = valid_mask.float()
+        cnt = valid_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        mean = scores.masked_fill(~valid_mask, 0.0).sum(dim=-1, keepdim=True) / cnt
+        diff = (scores - mean).masked_fill(~valid_mask, 0.0)
+        std = (diff.square().sum(dim=-1, keepdim=True) / cnt).sqrt().clamp(min=1.0e-5)
+        z = ((scores - mean) / std).masked_fill(~valid_mask, 1.0e30)
+        agg = z.amax(dim=(0, 1))
+        top_idx = torch.topk(agg, k=k_budget, dim=-1, sorted=True).indices
+        p_list = sorted(set(int(x) for x in top_idx.tolist()))
+
+        runs: List[Tuple[int, int]] = []
+        for pid in p_list:
+            s_tok = pid * page_size
+            if s_tok >= old_len:
+                continue
+            cnt_tok = min(s_tok + page_size, old_len) - s_tok
+            if runs and runs[-1][0] + runs[-1][1] == s_tok:
+                runs[-1] = (runs[-1][0], runs[-1][1] + cnt_tok)
+            else:
+                runs.append((s_tok, cnt_tok))
+        if not runs:
+            return None
+
+        fetched_toks = sum(n for _, n in runs)
+        needed_cap = fetched_toks + 1
+        if self._sparse_compact_buf is None or self._sparse_compact_buf.shape[0] < needed_cap:
+            alloc_cap = max(needed_cap, k_budget * page_size + 1, 256)
+            self._sparse_compact_buf = torch.empty(
+                (alloc_cap, self._token_bytes), dtype=torch.uint8, device=self._device
+            )
+            self._sparse_compact_use_ev = None
+        compact_buf = self._sparse_compact_buf
+
+        compute_stream = torch.cuda.current_stream(self._device)
+        d2h_ev = self._layer_d2h_events.get(layer_idx)
+        if d2h_ev is not None:
+            self._h2d_stream.wait_event(d2h_ev)
+        if self._sparse_compact_use_ev is not None:
+            self._h2d_stream.wait_event(self._sparse_compact_use_ev)
+
+        dst_tok = 0
+        if self.backend == "elastic_pin":
+            assert self.pool is not None
+            layer_base = self._layer_byte_offset(layer_idx)
+            h2d_ptr = int(self.pool.h2d_stream_ptr)
+            for s_tok, n_tok in runs:
+                self.pool.copy_to_device_async(
+                    layer_base + s_tok * self._token_bytes,
+                    n_tok * self._token_bytes,
+                    int(compact_buf[dst_tok].data_ptr()),
+                    h2d_ptr,
+                )
+                dst_tok += n_tok
+        else:
+            host_pos = self._host_pos_of[layer_idx]
+            with torch.cuda.stream(self._h2d_stream):
+                for s_tok, n_tok in runs:
+                    compact_buf[dst_tok : dst_tok + n_tok].copy_(
+                        self._pageable_host[host_pos, s_tok : s_tok + n_tok], non_blocking=False
+                    )
+                    dst_tok += n_tok
+
+        gather_ev = torch.cuda.Event()
+        gather_ev.record(self._h2d_stream)
+        compute_stream.wait_event(gather_ev)
+
+        # Append the freshly packed token right after the gathered history pages
+        compact_buf[dst_tok : dst_tok + 1].copy_(new_tok_u8[:1])
+        compact_len = dst_tok + 1
+
+        max_splits = 64
+        ws_elems = bsz * n_q_heads * max_splits * (head_dim + 2)
+        if self._flash_ws is None or self._flash_ws.numel() < ws_elems:
+            self._flash_ws = torch.empty((ws_elems,), dtype=torch.float32, device=self._device)
+        out = torch.empty((bsz, n_q_heads, 1, head_dim), dtype=torch.float16, device=self._device)
+        rc = _EP_KV_INT4_FLASH_DECODE_F16(
+            query.data_ptr(),
+            q_sb,
+            q_sh,
+            compact_buf.data_ptr(),
+            out.data_ptr(),
+            self._flash_ws.data_ptr(),
+            bsz,
+            n_q_heads,
+            self._num_kv_heads,
+            int(compact_len),
+            head_dim,
+            int(self.kv_group_size),
+            int(self._kv_scales_off_bytes),
+            int(self._token_bytes),
+            float(softmax_scale),
+            max_splits,
+            _current_cuda_stream_ptr(self._device),
+        )
+        if rc != 0:
+            return None
+
+        use_ev = torch.cuda.Event()
+        use_ev.record(compute_stream)
+        self._sparse_compact_use_ev = use_ev
+
+        self.h2d_bytes += fetched_toks * self._token_bytes
+        self.fused_decode_calls += 1
+        self.sparse_decode_calls += 1
+        self.sparse_offload_fetches += 1
+        self.sparse_offload_pages_fetched += len(p_list)
+        self.sparse_offload_pages_total += num_pages
+        return out.view(bsz, 1, n_q_heads, head_dim)
+
     def _run_fused_int8_decode(
         self,
         query: torch.Tensor,
@@ -1159,6 +1599,7 @@ class ElasticKVCache(Cache):
         seq_len: int,
         softmax_scale: float,
         slot: Optional[int] = None,
+        layer_idx: Optional[int] = None,
     ) -> Optional[torch.Tensor]:
         if not _KV_CUDA_CHECKED:
             _load_kv_cuda_kernels()
@@ -1185,25 +1626,93 @@ class ElasticKVCache(Cache):
         q_sb = 0 if bsz == 1 else int(query.stride(0))
         q_sh = 0 if n_q_heads == 1 else int(query.stride(1))
         if self.kv_quant == "int4":
-            rc = _EP_KV_INT4_FLASH_DECODE_F16(
-                query.data_ptr(),
-                q_sb,
-                q_sh,
-                kv_u8.data_ptr(),
-                out.data_ptr(),
-                self._flash_ws.data_ptr(),
-                bsz,
-                n_q_heads,
-                self._num_kv_heads,
-                int(seq_len),
-                head_dim,
-                int(self.kv_group_size),
-                int(self._kv_scales_off_bytes),
-                int(self._token_bytes),
-                float(softmax_scale),
-                max_splits,
-                _current_cuda_stream_ptr(self._device),
-            )
+            used_sparse = False
+            if (
+                self.sparse_decode
+                and layer_idx is not None
+                and layer_idx in self._page_minmax_i8
+                and _EP_KV_QUEST_SCORE_PAGES_I8 is not None
+                and _EP_KV_INT4_SPARSE_FLASH_DECODE_F16 is not None
+                and int(seq_len) >= self.sparse_min_seq_len
+            ):
+                page_size = self.kv_page_size
+                num_pages = (int(seq_len) + page_size - 1) // page_size
+                k_budget = self._sparse_budget_pages(num_pages)
+                if k_budget < num_pages:
+                    score_elems = bsz * self._num_kv_heads * num_pages
+                    if self._quest_scores_f32 is None or self._quest_scores_f32.numel() < score_elems:
+                        self._quest_scores_f32 = torch.empty(
+                            (max(score_elems, bsz * self._num_kv_heads * max(1, self._page_cap_pages)),),
+                            dtype=torch.float32,
+                            device=self._device,
+                        )
+                    mm = self._page_minmax_i8[layer_idx]
+                    sc = self._page_scales_f16[layer_idx]
+                    stream_ptr = _current_cuda_stream_ptr(self._device)
+                    rc_sc = _EP_KV_QUEST_SCORE_PAGES_I8(
+                        query.data_ptr(),
+                        q_sb,
+                        q_sh,
+                        mm.data_ptr(),
+                        sc.data_ptr(),
+                        self._quest_scores_f32.data_ptr(),
+                        bsz,
+                        n_q_heads,
+                        self._num_kv_heads,
+                        num_pages,
+                        head_dim,
+                        min(self.sparse_sink_pages, num_pages),
+                        min(self.sparse_recent_pages, num_pages),
+                        stream_ptr,
+                    )
+                    if rc_sc == 0:
+                        scores = self._quest_scores_f32[:score_elems].view(bsz, self._num_kv_heads, num_pages)
+                        page_indices = torch.topk(scores, k=k_budget, dim=-1, sorted=False).indices.contiguous()
+                        rc = _EP_KV_INT4_SPARSE_FLASH_DECODE_F16(
+                            query.data_ptr(),
+                            q_sb,
+                            q_sh,
+                            kv_u8.data_ptr(),
+                            page_indices.data_ptr(),
+                            out.data_ptr(),
+                            self._flash_ws.data_ptr(),
+                            bsz,
+                            n_q_heads,
+                            self._num_kv_heads,
+                            int(seq_len),
+                            int(k_budget),
+                            int(page_size),
+                            head_dim,
+                            int(self.kv_group_size),
+                            int(self._kv_scales_off_bytes),
+                            int(self._token_bytes),
+                            float(softmax_scale),
+                            max_splits,
+                            stream_ptr,
+                        )
+                        if rc == 0:
+                            used_sparse = True
+                            self.sparse_decode_calls += 1
+            if not used_sparse:
+                rc = _EP_KV_INT4_FLASH_DECODE_F16(
+                    query.data_ptr(),
+                    q_sb,
+                    q_sh,
+                    kv_u8.data_ptr(),
+                    out.data_ptr(),
+                    self._flash_ws.data_ptr(),
+                    bsz,
+                    n_q_heads,
+                    self._num_kv_heads,
+                    int(seq_len),
+                    head_dim,
+                    int(self.kv_group_size),
+                    int(self._kv_scales_off_bytes),
+                    int(self._token_bytes),
+                    float(softmax_scale),
+                    max_splits,
+                    _current_cuda_stream_ptr(self._device),
+                )
         else:
             rc = _EP_KV_INT8_FLASH_DECODE_F16(
                 query.data_ptr(),
@@ -1277,11 +1786,13 @@ class ElasticKVCache(Cache):
             if self._is_quantized:
                 if use_fused:
                     self._pack_kv_quant(key_states, value_states, buf[old_len:total_len])
+                    self._update_page_index(layer_idx, key_states, old_len)
                     layer._seq_len = total_len
                     if (
                         layer_idx == self.resident_layers - 1
                         and self._offloaded_layer_ids
                         and self.layers[self._offloaded_layer_ids[0]]._seq_len > 0
+                        and not self._will_use_sparse_offload(self._offloaded_layer_ids[0])
                     ):
                         first_off = self._offloaded_layer_ids[0]
                         if self._prefetched_in_slot[0] != (first_off, self.layers[first_off]._seq_len):
@@ -1294,6 +1805,7 @@ class ElasticKVCache(Cache):
                 active[0, :, :, old_len:total_len, :].copy_(key_states)
                 active[1, :, :, old_len:total_len, :].copy_(value_states)
                 self._pack_kv_quant(key_states, value_states, buf[old_len:total_len])
+                self._update_page_index(layer_idx, key_states, old_len)
                 layer._seq_len = total_len
                 k_out = active[0, :, :, :total_len, :]
                 v_out = active[1, :, :, :total_len, :]
@@ -1318,6 +1830,46 @@ class ElasticKVCache(Cache):
         pos = self._offload_pos_of[layer_idx]
         slot = pos & 1
         compute_stream = torch.cuda.current_stream(self._device)
+
+        # 0. Sparse offloaded page-fetch path: skip full-layer H2D prefetch completely!
+        if use_fused and self._will_use_sparse_offload(layer_idx):
+            self._prefetched_in_slot[slot] = None
+            if self._d2h_done_events[slot] is not None:
+                compute_stream.wait_event(self._d2h_done_events[slot])
+            d2h_buf = self._ensure_d2h_slot(slot, 1)
+            self._pack_kv_quant(key_states, value_states, d2h_buf[:1])
+            self._update_page_index(layer_idx, key_states, old_len)
+            pack_ev = torch.cuda.Event()
+            pack_ev.record(compute_stream)
+            self._d2h_stream.wait_event(pack_ev)
+            d2h_bytes = self._token_bytes
+            if self.backend == "elastic_pin":
+                assert self.pool is not None
+                dst_byte_off = self._layer_byte_offset(layer_idx) + old_len * self._token_bytes
+                self.pool.copy_from_device_async(
+                    dst_byte_off,
+                    d2h_bytes,
+                    int(d2h_buf.data_ptr()),
+                    int(self.pool.d2h_stream_ptr),
+                )
+            else:
+                host_pos = self._host_pos_of[layer_idx]
+                with torch.cuda.stream(self._d2h_stream):
+                    self._pageable_host[host_pos, old_len:total_len].copy_(d2h_buf[:1], non_blocking=False)
+            self.d2h_bytes += d2h_bytes
+            done_ev = torch.cuda.Event()
+            done_ev.record(self._d2h_stream)
+            self._d2h_done_events[slot] = done_ev
+            self._layer_d2h_events[layer_idx] = done_ev
+            layer._seq_len = total_len
+            num_off = len(self._offloaded_layer_ids)
+            if num_off > 1:
+                next_lidx = self._offloaded_layer_ids[(pos + 1) % num_off]
+                if not self._will_use_sparse_offload(next_lidx):
+                    self._schedule_prefetch_after(layer_idx)
+            return _FusedInt8KVHandle(
+                self, layer_idx, d2h_buf[:1], total_len, slot=None, is_sparse_offload=True
+            ), None
 
         # 1. Obtain previous history [0 : old_len] into raw_slots[slot]
         if old_len > 0:
@@ -1348,6 +1900,7 @@ class ElasticKVCache(Cache):
 
             # Pack the 1 appended token directly into raw_buf[old_len:total_len]
             self._pack_kv_quant(key_states, value_states, raw_buf[old_len:total_len])
+            self._update_page_index(layer_idx, key_states, old_len)
 
             # Schedule incremental D2H write for ONLY the 1 appended token via d2h_buf
             if self._d2h_done_events[slot] is not None:
@@ -1379,8 +1932,10 @@ class ElasticKVCache(Cache):
             self._layer_d2h_events[layer_idx] = done_ev
 
             layer._seq_len = total_len
-            # Prefetch next layer into opposite slot (1 - slot) while Flash-Decoding reads raw_buf[slot]
-            self._schedule_prefetch_after(layer_idx)
+            # Prefetch next layer into opposite slot (1 - slot) unless it uses sparse page fetch
+            num_off = len(self._offloaded_layer_ids)
+            if num_off > 1 and not self._will_use_sparse_offload(self._offloaded_layer_ids[(pos + 1) % num_off]):
+                self._schedule_prefetch_after(layer_idx)
             return _FusedInt8KVHandle(self, layer_idx, raw_buf[:total_len], total_len, slot=slot), None
 
         # 2. Assemble contiguous [B, H, total_len, D] in active_kv on compute_stream
@@ -1407,6 +1962,7 @@ class ElasticKVCache(Cache):
             d2h_buf = self._ensure_d2h_slot(slot, new_len)
             if self._is_quantized:
                 self._pack_kv_quant(key_states, value_states, d2h_buf[:new_len])
+                self._update_page_index(layer_idx, key_states, old_len)
             else:
                 # Pack [B, H, new_len, D] -> [new_len, 2, B, H, D]
                 d2h_buf[:new_len, 0].copy_(key_states.permute(2, 0, 1, 3))
@@ -1440,7 +1996,9 @@ class ElasticKVCache(Cache):
         layer._seq_len = total_len
 
         # 4. Overlap H2D prefetch for next layer & slab pre-pinning while current attention runs
-        self._schedule_prefetch_after(layer_idx)
+        num_off = len(self._offloaded_layer_ids)
+        if num_off > 1 and not self._will_use_sparse_offload(self._offloaded_layer_ids[(pos + 1) % num_off]):
+            self._schedule_prefetch_after(layer_idx)
 
         k_out = active[0, :, :, :total_len, :]
         v_out = active[1, :, :, :total_len, :]
@@ -1716,6 +2274,8 @@ class ElasticKVCache(Cache):
         if not self._offloaded_layer_ids:
             self._raw_slots = [None, None]
             self._d2h_slots = [None, None]
+            self._sparse_compact_buf = None
+            self._sparse_compact_use_ev = None
             if reclaim_promoted_host and self.pool is not None:
                 self.pool.reclaim_now(self.pool.num_slabs)
             torch.cuda.empty_cache()
@@ -1769,6 +2329,14 @@ class ElasticKVCache(Cache):
         for b in self._d2h_slots:
             if b is not None:
                 total += b.numel() * b.element_size()
+        for b in self._page_minmax_i8.values():
+            total += b.numel() * b.element_size()
+        for b in self._page_scales_f16.values():
+            total += b.numel() * b.element_size()
+        if self._quest_scores_f32 is not None:
+            total += self._quest_scores_f32.numel() * self._quest_scores_f32.element_size()
+        if self._sparse_compact_buf is not None:
+            total += self._sparse_compact_buf.numel() * self._sparse_compact_buf.element_size()
         return total
 
     def pool_stats(self) -> Optional[PoolStats]:
@@ -1790,6 +2358,16 @@ class ElasticKVCache(Cache):
             "kv_group_size": self.kv_group_size if self.kv_quant == "int4" else None,
             "fused_decode": self.fused_decode,
             "fused_decode_calls": self.fused_decode_calls,
+            "sparse_decode": self.sparse_decode,
+            "sparse_decode_calls": self.sparse_decode_calls,
+            "sparse_offload_fetches": self.sparse_offload_fetches,
+            "sparse_offload_avg_pages_ratio": (
+                (self.sparse_offload_pages_fetched / self.sparse_offload_pages_total)
+                if self.sparse_offload_pages_total > 0
+                else 0.0
+            ),
+            "kv_page_size": self.kv_page_size,
+            "sparse_top_k_pages": self.sparse_top_k_pages,
             "num_layers": self.num_layers,
             "resident_layers": self.resident_layers,
             "offloaded_layers": len(self._offloaded_layer_ids),
@@ -1827,6 +2405,7 @@ class ElasticKVCache(Cache):
         self._d2h_slots = [None, None]
         self._active_kv = None
         self._pageable_host = None
+        self._clear_page_index()
         if self.pool is not None:
             self.pool.close()
             self.pool = None

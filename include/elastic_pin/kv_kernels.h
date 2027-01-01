@@ -157,6 +157,80 @@ int ep_kv_int4_flash_decode_f16(
     void* cuda_stream
 );
 
+
+/*
+ * Update GPU-resident per-page INT8 Key min/max index incrementally for Quest-style sparse KV.
+ *
+ * k_f16:      [B, H_kv, new_len, D] FP16 (arbitrary B/H/N strides, contiguous D).
+ * minmax_i8:  [cap_pages, B, H_kv, 2, D] int8 (0 = min, 1 = max), conservative floor/ceil bounds.
+ * scales_f16: [cap_pages, B, H_kv] FP16 per-(page, b, h_kv) symmetric scale.
+ */
+int ep_kv_page_minmax_update_f16(
+    const void* k_f16,
+    int64_t k_stride_b,
+    int64_t k_stride_h,
+    int64_t k_stride_n,
+    int8_t* minmax_i8,
+    void* scales_f16,
+    int batch_size,
+    int num_kv_heads,
+    int head_dim,
+    int old_len,
+    int new_len,
+    int page_size,
+    int cap_pages,
+    void* cuda_stream
+);
+
+/*
+ * Compute Quest upper-bound attention scores per (B, H_kv, page) on GPU.
+ * Sink pages (< sink_pages) and recent pages (>= num_pages - recent_pages) receive +1e30f
+ * so downstream GPU torch.topk always selects them without CPU synchronization.
+ */
+int ep_kv_quest_score_pages_i8(
+    const void* q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const int8_t* minmax_i8,
+    const void* scales_f16,
+    float* scores_f32,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int num_pages,
+    int head_dim,
+    int sink_pages,
+    int recent_pages,
+    void* cuda_stream
+);
+
+/*
+ * Sparse Split-K Flash-Decoding directly over token-major INT4 KV using per-(B, H_kv) page indices.
+ * page_indices: [B, H_kv, num_selected_pages] int64_t (directly accepts torch.topk indices on GPU).
+ */
+int ep_kv_int4_sparse_flash_decode_f16(
+    const void* q_f16,
+    int64_t q_stride_b,
+    int64_t q_stride_h,
+    const uint8_t* kv_u8,
+    const int64_t* page_indices,
+    void* out_f16,
+    float* workspace_f32,
+    int batch_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int seq_len,
+    int num_selected_pages,
+    int page_size,
+    int head_dim,
+    int group_size,
+    int64_t params_off_bytes,
+    int64_t token_bytes,
+    float softmax_scale,
+    int max_splits,
+    void* cuda_stream
+);
+
 #ifdef __cplusplus
 }
 #endif

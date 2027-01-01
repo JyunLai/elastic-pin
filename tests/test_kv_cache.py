@@ -855,3 +855,145 @@ def test_moe_resize_vram_slots_and_rebalance(tmp_path):
     finally:
         kv.close()
         moe.close()
+
+
+def test_m3_resident_sparse_and_needle_recall():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(123)
+    B, Hq, Hkv, S, D = 1, 8, 4, 1024, 128
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    kv = ElasticKVCache(
+        num_layers=2,
+        max_seq_len=1280,
+        resident_layers=2,
+        kv_quant="int4",
+        kv_group_size=64,
+        fused_decode=True,
+        sparse_decode=True,
+        kv_page_size=32,
+        sparse_top_k_pages=8,
+        sparse_sink_pages=1,
+        sparse_recent_pages=2,
+        sparse_min_seq_len=256,
+        enable_bg_daemon=False,
+    )
+    try:
+        k = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.2
+        v = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.1
+        # Plant a strong needle key+value far outside sink (0..31) and recent (960..1023)
+        needle_pos = 420
+        needle_dir = torch.nn.functional.normalize(torch.randn((D,), dtype=torch.float16, device="cuda"), dim=0)
+        needle_val = torch.randn((D,), dtype=torch.float16, device="cuda") * 5.0
+        k[0, 1, needle_pos] = needle_dir * 8.0
+        v[0, 1, needle_pos] = needle_val
+
+        for l in range(2):
+            kv.update(k, v, l)
+
+        # Decode query aligned with planted needle on KV head 1 (Q heads 2, 3)
+        q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda") * 0.1
+        q[0, 2, 0] = needle_dir * 4.0
+        k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.2
+        v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.1
+        h0, _ = kv.update(k1, v1, 0)
+        assert isinstance(h0, _FusedInt8KVHandle) and not h0.is_sparse_offload
+        out_sp, _ = elastic_int8_attention_forward(_DummyMod(), q, h0, None, None, scaling=scale)
+        assert kv.sparse_decode_calls == 1
+
+        # Compare against exact dense INT4 reference on the planted head
+        k_all, v_all = kv.get_layer_kv(0)
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q,
+            k_all.repeat_interleave(Hq // Hkv, dim=1),
+            v_all.repeat_interleave(Hq // Hkv, dim=1),
+            scale=scale,
+        ).transpose(1, 2)
+        cos = torch.nn.functional.cosine_similarity(out_sp[0, 0, 2].float().unsqueeze(0), ref[0, 0, 2].float().unsqueeze(0)).item()
+        assert cos > 0.999, f"Needle retrieval cosine too low: {cos}"
+
+        # With top_k_pages >= num_pages (33), sparse path falls back cleanly to dense exact
+        kv.sparse_top_k_pages = 64
+        prev_sp = kv.sparse_decode_calls
+        out_all, _ = elastic_int8_attention_forward(_DummyMod(), q, h0, None, None, scaling=scale)
+        assert kv.sparse_decode_calls == prev_sp
+        assert float((out_all - ref).abs().max()) < 5e-3
+    finally:
+        kv.close()
+
+
+@pytest.mark.parametrize("backend", ["elastic_pin", "cpu_pageable"])
+def test_m3_offloaded_sparse_page_fetch_and_dynamic_enable(backend: str):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from elastic_pin.kv_cache import ElasticKVCache, _FusedInt8KVHandle, elastic_int8_attention_forward
+
+    torch.manual_seed(321)
+    B, Hq, Hkv, S, D = 1, 8, 4, 1024, 128
+    scale = 1.0 / (D ** 0.5)
+
+    class _DummyMod:
+        training = False
+
+    # Start dense (sparse_decode=False), then dynamically enable post-prefill
+    kv = ElasticKVCache(
+        num_layers=3,
+        max_seq_len=1280,
+        resident_layers=1,
+        backend=backend,
+        kv_quant="int4",
+        kv_group_size=64,
+        fused_decode=True,
+        enable_bg_daemon=False,
+    )
+    try:
+        k = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.2
+        v = torch.randn((B, Hkv, S, D), dtype=torch.float16, device="cuda") * 0.1
+        needle_pos = 515
+        needle_dir = torch.nn.functional.normalize(torch.randn((D,), dtype=torch.float16, device="cuda"), dim=0)
+        needle_val = torch.randn((D,), dtype=torch.float16, device="cuda") * 6.0
+        k[0, 3, needle_pos] = needle_dir * 8.0
+        v[0, 3, needle_pos] = needle_val
+
+        for l in range(3):
+            kv.update(k, v, l)
+
+        built = kv.enable_sparse_decode(
+            page_size=32, top_k_pages=8, sink_pages=1, recent_pages=2, min_seq_len=256, offload_fetch=True
+        )
+        assert built == 3
+
+        kv.h2d_bytes = 0
+        q = torch.randn((B, Hq, 1, D), dtype=torch.float16, device="cuda") * 0.1
+        q[0, 6, 0] = needle_dir * 4.0
+        for l in range(3):
+            k1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.2
+            v1 = torch.randn((B, Hkv, 1, D), dtype=torch.float16, device="cuda") * 0.1
+            h, _ = kv.update(k1, v1, l)
+            assert isinstance(h, _FusedInt8KVHandle)
+            if l >= 1:
+                assert h.is_sparse_offload
+            out_sp, _ = elastic_int8_attention_forward(_DummyMod(), q, h, None, None, scaling=scale)
+            k_all, v_all = kv.get_layer_kv(l)
+            ref = torch.nn.functional.scaled_dot_product_attention(
+                q,
+                k_all.repeat_interleave(Hq // Hkv, dim=1),
+                v_all.repeat_interleave(Hq // Hkv, dim=1),
+                scale=scale,
+            ).transpose(1, 2)
+            cos = torch.nn.functional.cosine_similarity(out_sp[0, 0, 6].float().unsqueeze(0), ref[0, 0, 6].float().unsqueeze(0)).item()
+            assert cos > 0.998, f"layer={l} backend={backend} needle cosine too low: {cos}"
+
+        st = kv.stats()
+        assert st["sparse_offload_fetches"] == 2
+        # Fetched 8/32 = 25% of pages per offloaded layer!
+        assert st["sparse_offload_avg_pages_ratio"] <= 0.30
+        assert kv.h2d_bytes < 2 * S * kv._token_bytes * 0.35
+    finally:
+        kv.close()
